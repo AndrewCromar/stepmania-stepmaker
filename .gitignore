@@ -1,0 +1,18 @@
+# Never commit music or generated packs: most songs can't be redistributed.
+*.mp3
+*.ogg
+*.flac
+*.wav
+*.m4a
+*.opus
+*.aac
+*.wma
+*.webm
+*.sm
+*.ssc
+*.zip
+My Songs/
+
+__pycache__/
+*.pyc
+.venv/
