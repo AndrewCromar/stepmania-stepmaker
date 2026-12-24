@@ -237,6 +237,17 @@ impl Tags {
     }
 }
 
+/// Is this an OGG the game can play as it is?
+pub(crate) fn is_stereo_vorbis(path: &Path) -> bool {
+    let mut start = [0u8; 64];
+    let read = File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut start));
+    // The stream's first packet: "\x01vorbis", four bytes of version, then the channel count.
+    let at = start.windows(7).position(|w| w == b"\x01vorbis");
+    read.is_ok()
+        && start.starts_with(b"OggS")
+        && at.is_some_and(|i| start.get(i + 11).is_some_and(|c| (1..=2).contains(c)))
+}
+
 /// Is this a file we should offer to chart?
 pub fn is_audio(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))

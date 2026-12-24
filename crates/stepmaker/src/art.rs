@@ -104,7 +104,7 @@ mod tests {
     /// Something with detail everywhere.
     fn busy(w: u32, h: u32) -> RgbImage {
         RgbImage::from_fn(w, h, |x, y| {
-            let v = (x * 7919 ^ y * 104_729).wrapping_mul(2_654_435_761) >> 24;
+            let v = ((x * 7919) ^ (y * 104_729)).wrapping_mul(2_654_435_761) >> 24;
             Rgb([60 + (v / 2) as u8, (x * 255 / w) as u8, (y * 255 / h) as u8])
         })
     }

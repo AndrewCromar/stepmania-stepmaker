@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use stepmaker::{
-    Audio, Downloader, Settings, Speed, TRIES, Tags, Tempo, Track, folder_name, is_audio, is_link, make_song, may_pass,
-    pause_after,
+    Audio, Downloader, Settings, Speed, TRIES, Tags, Tempo, Track, back_up, backup_folder, existing_song, folder_name,
+    is_audio, is_link, make_song, may_pass, pause_after,
 };
 
 /// Turn audio files into StepMania / Project OutFox songs.
@@ -46,7 +46,7 @@ struct Args {
     /// Also write an audio file with a tick on each Hard step
     #[arg(long)]
     preview: bool,
-    /// Overwrite songs already made
+    /// Replace songs already made, keeping a backup of the old version
     #[arg(long)]
     force: bool,
 }
@@ -162,8 +162,12 @@ fn make(song: &Source, downloads: &Downloads, args: &Args) -> Result<String> {
             slot.clone_from(value);
         }
     }
-    if !args.force && args.out.join(folder_name(&tags)).join("song.sm").exists() {
-        return Ok(format!("skip  {}: already made (use --force to replace it and any edits)", tags.title));
+    let target = args.out.join(folder_name(&tags));
+    if existing_song(&target).is_some() {
+        if !args.force {
+            return Ok(format!("skip  {}: already made (use --force to replace it)", tags.title));
+        }
+        back_up(&target, &backup_folder().context("there's no home folder to keep backups in")?)?;
     }
     let stem = file.file_stem().unwrap_or_default();
     let vocals = args.vocals.as_ref().and_then(|dir| {

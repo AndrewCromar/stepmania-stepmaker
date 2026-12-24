@@ -71,6 +71,16 @@ Change what's wrong, then press **Make again**.
 If *every* song is off by the same amount, it's probably audio delay. Fix that
 in the game's settings instead.
 
+## Replacing songs
+
+Songs that are already in the output folder are skipped, and a button offers to
+replace them. To give a whole mix the newest steps, press **Update mix…** in
+**Advanced**. That only needs the finished songs, not the files you made them from.
+
+Songs whose steps you edited, or that somebody else made, are only replaced if
+you pick them yourself. The old version is always kept as a backup: **Open
+backups** is in the same window. To undo, copy a folder back into the mix.
+
 ## Command line
 
 The download also has `stepmaker`, which does the same without a window:

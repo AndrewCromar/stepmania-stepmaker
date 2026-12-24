@@ -6,8 +6,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use stepmaker::{
-    Difficulty, Downloader, Settings, TRIES, Tags, Tempo, Track, folder_name, is_audio, make_song, may_pass,
-    pause_after,
+    Difficulty, Downloader, Existing, Settings, TRIES, Tags, Tempo, Track, back_up, backup_folder, existing_song,
+    folder_name, is_audio, make_song_in, may_pass, pause_after, reopen,
 };
 use tempfile::TempDir;
 
@@ -21,6 +21,8 @@ pub struct Entry {
     pub state: State,
     /// The result of the last time it was made.
     pub made: Option<Made>,
+    /// The finished song this one is a new version of.
+    home: Option<PathBuf>,
     /// What was asked for that time, to notice later edits.
     asked: Option<(Tags, Settings, PathBuf)>,
 }
@@ -43,8 +45,8 @@ pub enum State {
     Retrying(u32),
     Working,
     Done,
-    /// The mix already has this song and we didn't make it, so it was left alone.
-    AlreadyThere,
+    /// The mix already had this song, so it was left alone.
+    AlreadyThere(Existing),
     Failed(String),
 }
 
@@ -76,7 +78,7 @@ impl Entry {
     pub fn wants_making(&self, pack: &Path) -> bool {
         match self.state {
             State::Ready => true,
-            State::Done | State::AlreadyThere | State::Failed(_) => self.edited(pack),
+            State::Done | State::AlreadyThere(_) | State::Failed(_) => self.edited(pack),
             _ => false,
         }
     }
@@ -94,6 +96,7 @@ struct Job {
     settings: Settings,
     /// Where we put this song earlier, which is ours to replace.
     ours: Option<PathBuf>,
+    home: Option<PathBuf>,
     replace: bool,
 }
 
@@ -182,7 +185,7 @@ enum Event {
     Fetched(usize, Result<(PathBuf, Box<Tags>), String>),
     Found(PathBuf, Box<Tags>),
     Started(usize),
-    Finished(usize, Result<Option<Made>, String>),
+    Finished(usize, Result<Outcome, String>),
 }
 
 pub struct Queue {
@@ -253,7 +256,7 @@ impl Queue {
     fn push(&mut self, source: PathBuf, link: Option<Link>, tags: Tags, state: State) -> usize {
         self.next_id += 1;
         let (settings, id) = (Settings::default(), self.next_id);
-        self.entries.push(Entry { id, source, link, tags, settings, state, made: None, asked: None });
+        self.entries.push(Entry { id, source, link, tags, settings, state, made: None, home: None, asked: None });
         id
     }
 
@@ -390,8 +393,8 @@ impl Queue {
                 }
                 Event::Started(id) => self.with(id, |e| e.state = State::Working),
                 Event::Finished(id, result) => self.with(id, |e| match result {
-                    Ok(Some(made)) => (e.state, e.made) = (State::Done, Some(made)),
-                    Ok(None) => e.state = State::AlreadyThere,
+                    Ok(Outcome::Made(made)) => (e.state, e.made) = (State::Done, Some(made)),
+                    Ok(Outcome::Kept(existing)) => e.state = State::AlreadyThere(existing),
                     Err(why) => e.state = State::Failed(why),
                 }),
             }
@@ -428,9 +431,42 @@ impl Queue {
                 tags: e.tags.clone(),
                 settings: e.settings.clone(),
                 ours: e.made.as_ref().map(|m| m.folder.clone()),
+                home: e.home.clone(),
                 replace,
             });
         });
+    }
+
+    /// Songs that were skipped, but could be replaced without losing anyone's work.
+    pub fn replaceable(&self) -> Vec<usize> {
+        let can = |e: &&Entry| matches!(e.state, State::AlreadyThere(existing) if existing.is_replaceable());
+        self.entries.iter().filter(can).map(|e| e.id).collect()
+    }
+
+    /// Make finished songs again, each from its own folder.
+    pub fn remake(&mut self, folders: &[PathBuf], pack: &Path) {
+        for folder in folders {
+            self.entries.retain(|e| e.busy() || e.home.as_ref() != Some(folder));
+            if self.entries.iter().any(|e| e.home.as_ref() == Some(folder)) {
+                continue;
+            }
+            match reopen(folder) {
+                Ok((music, tags, settings)) => {
+                    let id = self.push(music, None, tags, State::Ready);
+                    self.with(id, |e| (e.home, e.settings) = (Some(folder.clone()), settings));
+                    self.make(id, pack, true);
+                }
+                Err(e) => {
+                    let title = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    self.push(
+                        folder.clone(),
+                        None,
+                        Tags { title, ..Default::default() },
+                        State::Failed(format!("{e:#}")),
+                    );
+                }
+            }
+        }
     }
 
     pub fn make_all(&mut self, pack: &Path) {
@@ -441,12 +477,32 @@ impl Queue {
     }
 }
 
-/// `Ok(None)` means the song was already there and was left alone.
-fn run(job: Job) -> Result<Option<Made>> {
-    let target = job.pack.join(folder_name(&job.tags));
+/// Where replaced songs are kept.
+pub fn backups() -> Option<PathBuf> {
+    // Tests mustn't leave anything among the user's own backups.
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("stepmaker-test-backups-{}", std::process::id())));
+    }
+    backup_folder()
+}
+
+enum Outcome {
+    Made(Made),
+    /// There was a song already, and it was left alone.
+    Kept(Existing),
+}
+
+fn run(job: Job) -> Result<Outcome> {
+    let home = job.home.filter(|h| h.parent() == Some(&job.pack));
+    let target = home.unwrap_or_else(|| job.pack.join(folder_name(&job.tags)));
     let ours = job.ours.as_ref() == Some(&target);
-    if !ours && target.join("song.sm").exists() && !job.replace {
-        return Ok(None);
+    if let Some(existing) = existing_song(&target) {
+        if !ours && !job.replace {
+            return Ok(Outcome::Kept(existing));
+        }
+        if !ours || !existing.is_replaceable() {
+            back_up(&target, &backups().context("there's no home folder to keep backups in")?)?;
+        }
     }
     if let Some(old) = job.ours.filter(|old| *old != target && old.parent() == Some(&job.pack)) {
         // Retitled since last time: move the folder instead of leaving two.
@@ -454,8 +510,8 @@ fn run(job: Job) -> Result<Option<Made>> {
             std::fs::rename(&old, &target).with_context(|| format!("renaming {}", old.display()))?;
         }
     }
-    let made = make_song(&job.source, &job.pack, &job.tags, &job.settings)?;
-    Ok(Some(Made {
+    let made = make_song_in(&job.source, &target, &job.tags, &job.settings)?;
+    Ok(Outcome::Made(Made {
         folder: made.folder,
         bpm: made.song.grid.bpm,
         tempo: made.song.tempo,
@@ -687,13 +743,47 @@ echo "{\"title\": \"Band - Song ${last##*/} (Official Video)\"}"
         let read = || std::fs::read_to_string(pack.join("Band - Two/song.sm")).unwrap();
         later.make_all(&pack);
         wait(&mut later, idle);
-        assert_eq!((later.entries[0].state.clone(), read().as_str()), (State::AlreadyThere, "edited by hand"));
+        assert_eq!(
+            (later.entries[0].state.clone(), read().as_str()),
+            (State::AlreadyThere(Existing::Edited), "edited by hand")
+        );
+        assert!(later.replaceable().is_empty(), "an edited song was offered for replacing");
         assert!(!later.entries[0].wants_making(&pack));
         let id = later.entries[0].id;
         later.make(id, &pack, true);
         wait(&mut later, idle);
         assert_eq!(later.entries[0].state, State::Done);
         assert!(read().contains("#TITLE:Two;"));
+        let saved: Vec<PathBuf> = std::fs::read_dir(backups().unwrap().join("My Mix"))
+            .unwrap()
+            .map(|e| e.unwrap().path().join("song.sm"))
+            .filter(|p| std::fs::read_to_string(p).unwrap() == "edited by hand")
+            .collect();
+        assert_eq!(saved.len(), 1, "the edited steps weren't backed up");
+
+        // One we made ourselves is offered.
+        let mut again = Queue::new(|| {});
+        again.add(vec![music.join("more")]);
+        wait(&mut again, |q| q.entries.len() == 1);
+        again.make_all(&pack);
+        wait(&mut again, idle);
+        assert_eq!(again.replaceable(), [again.entries[0].id]);
+
+        // A whole mix can be made again from its own folders, keeping fixes and art.
+        let uno = pack.join("Band - Uno");
+        let sm = std::fs::read_to_string(uno.join("song.sm")).unwrap();
+        std::fs::write(uno.join("art.png"), "art").unwrap();
+        std::fs::write(uno.join("song.sm"), sm.replace("#BANNER:;", "#BANNER:art.png;")).unwrap();
+        let music = std::fs::read(uno.join("song.ogg")).unwrap();
+        let mut remade = Queue::new(|| {});
+        remade.remake(std::slice::from_ref(&uno), &pack);
+        wait(&mut remade, idle);
+        assert_eq!(remade.entries[0].state, State::Done);
+        assert_eq!(remade.entries[0].made.as_ref().unwrap().bpm, 60.0, "its corrected speed was lost");
+        assert!(std::fs::read_to_string(uno.join("song.sm")).unwrap().contains("#BANNER:art.png;"));
+        assert_eq!(std::fs::read(uno.join("song.ogg")).unwrap(), music, "the music was squeezed again");
+        assert_eq!(existing_song(&uno), Some(Existing::Current));
+        let _ = std::fs::remove_dir_all(backups().unwrap().join("My Mix"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

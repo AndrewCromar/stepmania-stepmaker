@@ -227,7 +227,7 @@ impl Downloader {
 const PROGRAM: &str = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
 
 /// Where a yt-dlp we installed ourselves lives.
-fn own_folder() -> Option<PathBuf> {
+pub(crate) fn own_folder() -> Option<PathBuf> {
     let from = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
     let home = std::env::home_dir().filter(|h| h.is_absolute());
     let data = if cfg!(windows) {

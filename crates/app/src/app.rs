@@ -1,10 +1,10 @@
 //! The window.
 
-use crate::queue::{Entry, Install, Queue, State};
+use crate::queue::{Entry, Install, Queue, State, backups};
 use eframe::egui::{self, Align, Button, Color32, Layout, RichText, TextEdit, TextureHandle, vec2};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
-use stepmaker::{EXTENSIONS, Settings, Speed, TRIES, Tempo, is_link};
+use stepmaker::{EXTENSIONS, Existing, Settings, Speed, TRIES, Tempo, is_link, songs_in};
 
 const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
 const AMBER: Color32 = Color32::from_rgb(235, 180, 80);
@@ -17,6 +17,25 @@ enum Picked {
     Output(PathBuf),
     /// The game's Songs folder, if it was found.
     Detected(Option<PathBuf>),
+}
+
+/// What making a whole mix again would do.
+struct Update {
+    pack: PathBuf,
+    old: Vec<PathBuf>,
+    current: usize,
+    edited: usize,
+    others: usize,
+}
+
+impl Update {
+    fn new(pack: &Path) -> Update {
+        let songs = songs_in(pack);
+        let count = |kind| songs.iter().filter(|(_, k)| *k == kind).count();
+        let (current, edited, others) = (count(Existing::Current), count(Existing::Edited), count(Existing::NotOurs));
+        let old = songs.into_iter().filter(|(_, k)| *k == Existing::Older).map(|(folder, _)| folder).collect();
+        Update { pack: pack.to_path_buf(), old, current, edited, others }
+    }
 }
 
 enum Action {
@@ -42,6 +61,8 @@ pub struct App {
     selected: Option<usize>,
     picked: Option<Receiver<Picked>>,
     cover: Option<(usize, Option<TextureHandle>)>,
+    /// The question about updating a mix, while it's open.
+    update: Option<Update>,
 }
 
 impl App {
@@ -71,6 +92,7 @@ impl App {
             selected: None,
             picked: None,
             cover: None,
+            update: None,
         }
     }
 
@@ -287,6 +309,20 @@ impl App {
                         }
                     } else if !entries.is_empty() {
                         ui.label("All done");
+                        let old = self.queue.replaceable();
+                        let text = if old.len() == 1 {
+                            "Replace 1 existing song".into()
+                        } else {
+                            format!("Replace {} existing songs", old.len())
+                        };
+                        if !old.is_empty()
+                            && let Some(pack) = self.pack()
+                            && ui.button(text).on_hover_text("The old versions are kept as backups").clicked()
+                        {
+                            for id in old {
+                                self.queue.make(id, &pack, true);
+                            }
+                        }
                     }
                 });
             });
@@ -305,7 +341,8 @@ impl App {
                         State::Retrying(attempt) => (AMBER, format!("trying again ({attempt} of {TRIES})")),
                         State::Working => (AMBER, "making…".into()),
                         State::Done => (GREEN, "done".into()),
-                        State::AlreadyThere => (AMBER, "already there, skipped".into()),
+                        State::AlreadyThere(Existing::Edited) => (AMBER, "already there, with edited steps".into()),
+                        State::AlreadyThere(_) => (AMBER, "already there, skipped".into()),
                         State::Failed(_) => (RED, "failed".into()),
                     };
                     let below = match &entry.state {
@@ -377,6 +414,10 @@ impl App {
             if ui.add_enabled(self.queue.entries.iter().any(|e| !e.busy()), Button::new("Clear list")).clicked() {
                 self.queue.entries.retain(Entry::busy);
             }
+            let update = Button::new("Update mix…");
+            if ui.add_enabled(pack.is_some(), update).on_hover_text("Make this mix's songs again").clicked() {
+                self.update = pack.as_deref().map(Update::new);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let text = match to_make {
                     0 => "Make songs".to_string(),
@@ -399,6 +440,54 @@ impl App {
                 self.link_box(ui);
             });
         });
+    }
+
+    /// Ask before making a whole mix again.
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        let Some(update) = &self.update else { return };
+        let mut answer = None;
+        let shown = egui::Modal::new(egui::Id::unique("update mix")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading(format!("Update {}?", update.pack.file_name().unwrap_or_default().to_string_lossy()));
+            let songs = |n: usize| if n == 1 { "1 song".to_string() } else { format!("{n} songs") };
+            if update.old.is_empty() {
+                ui.label("There's nothing to update.");
+            } else {
+                ui.label(format!("{} made by an earlier version will get new steps.", songs(update.old.len())));
+                ui.label("The music and pictures stay, and the old versions are kept as backups.");
+            }
+            for (count, why) in [
+                (update.current, "already up to date"),
+                (update.edited, "left alone, because the steps were edited by hand"),
+                (update.others, "left alone, because this app didn't make the steps"),
+            ] {
+                if count > 0 {
+                    ui.weak(format!("{} {why}", songs(count)));
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if !update.old.is_empty() && ui.button(format!("Update {}", songs(update.old.len()))).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button(if update.old.is_empty() { "Close" } else { "Cancel" }).clicked() {
+                    answer = Some(false);
+                }
+                if let Some(folder) = backups().filter(|b| b.is_dir())
+                    && ui.button("Open backups").clicked()
+                {
+                    open(&folder);
+                }
+            });
+        });
+        if answer.is_none() && !shown.should_close() {
+            return;
+        }
+        if let Some(update) = self.update.take()
+            && answer == Some(true)
+        {
+            self.queue.remake(&update.old, &update.pack);
+        }
     }
 
     /// The window with every setting.
@@ -434,9 +523,9 @@ impl App {
                     State::Fetching => (AMBER, "getting…".into()),
                     State::Retrying(attempt) => (AMBER, format!("trying again ({attempt} of {TRIES})")),
                     State::Working => (AMBER, "making…".into()),
-                    State::Done | State::AlreadyThere if edited => (AMBER, "changed, make again".into()),
+                    State::Done | State::AlreadyThere(_) if edited => (AMBER, "changed, make again".into()),
                     State::Done => (GREEN, entry.made.as_ref().map_or("done".into(), |m| format!("{:.1} BPM", m.bpm))),
-                    State::AlreadyThere => (AMBER, "already in this mix".into()),
+                    State::AlreadyThere(_) => (AMBER, "already in this mix".into()),
                     State::Failed(_) => (RED, "failed".into()),
                 };
                 let name = if entry.tags.title.is_empty() { "(no title)" } else { &entry.tags.title };
@@ -595,9 +684,14 @@ fn result(ui: &mut egui::Ui, entry: &Entry, pack: Option<&Path>) -> Option<Actio
     if let State::Failed(why) = &entry.state {
         ui.colored_label(RED, format!("Couldn't {} this song: {why}", if entry.unfetched() { "get" } else { "make" }));
     }
-    if entry.state == State::AlreadyThere {
+    if let State::AlreadyThere(existing) = entry.state {
         ui.label("This mix already has a song with this name, so it was left alone.");
-        ui.label("Replacing it loses any edits made to its steps.");
+        match existing {
+            Existing::Edited => drop(ui.colored_label(AMBER, "Its steps were edited by hand.")),
+            Existing::NotOurs => drop(ui.colored_label(AMBER, "Its steps weren't made by this app.")),
+            Existing::Current | Existing::Older => {}
+        }
+        ui.label("If you replace it, the old version is kept as a backup.");
     }
     if let Some(made) = &entry.made {
         ui.horizontal(|ui| {
@@ -624,7 +718,7 @@ fn result(ui: &mut egui::Ui, entry: &Entry, pack: Option<&Path>) -> Option<Actio
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let can = pack.is_some() && !entry.busy();
-        if entry.state == State::AlreadyThere {
+        if matches!(entry.state, State::AlreadyThere(_)) {
             if ui.add_enabled(can, Button::new("Replace it")).clicked() {
                 action = Some(Action::Replace(entry.id));
             }
@@ -655,6 +749,7 @@ impl eframe::App for App {
         self.take_news(&ui.ctx().clone());
         if self.advanced {
             self.everything(ui);
+            self.update_dialog(&ui.ctx().clone());
         } else {
             self.simple(ui);
         }
@@ -914,6 +1009,57 @@ mod tests {
         harness.run_steps(2);
         wait(&mut harness, |app| app.queue.entries.iter().all(|e| !e.busy()));
         assert_eq!(harness.state().queue.entries[1].state, State::Ready);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replaces_songs_when_asked() {
+        let dir = std::env::temp_dir().join(format!("stepmaker-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["One", "Two", "Three"] {
+            write_song(&dir.join(format!("Some Band - {name}.ogg")));
+        }
+        let pack = dir.join("Songs/Replaced");
+        let start = || {
+            let mut harness = Harness::builder().with_size(vec2(860.0, 600.0)).build_eframe(|cc| App::new(cc, vec![]));
+            harness.state_mut().set_output(pack.clone());
+            harness
+        };
+        let idle = |app: &App| app.queue.entries.len() == 3 && app.queue.entries.iter().all(|e| !e.busy());
+        let mut harness = start();
+        harness.state_mut().queue.add(vec![dir.clone()]);
+        wait(&mut harness, idle);
+
+        // Pretend one is from an earlier version, and another was edited.
+        let sm = |name: &str| pack.join(format!("Some Band - {name}/song.sm"));
+        let marker = sm("One").with_file_name("stepmaker.json");
+        let text = std::fs::read_to_string(&marker).unwrap();
+        std::fs::write(&marker, text.replace(env!("CARGO_PKG_VERSION"), "1.0.0")).unwrap();
+        std::fs::write(sm("Two"), "#TITLE:Mine;").unwrap();
+
+        let mut harness = start();
+        harness.state_mut().queue.add(vec![dir.clone()]);
+        wait(&mut harness, idle);
+        shot(&mut harness, "replace");
+        harness.get_by_label("Replace 2 existing songs").click();
+        harness.run_steps(2);
+        wait(&mut harness, idle);
+        let done = harness.state().queue.entries.iter().filter(|e| e.state == State::Done).count();
+        assert_eq!((done, std::fs::read_to_string(sm("Two")).unwrap().as_str()), (2, "#TITLE:Mine;"));
+
+        std::fs::write(&marker, text.replace(env!("CARGO_PKG_VERSION"), "1.0.0")).unwrap();
+        let mut harness = start();
+        harness.state_mut().advanced = true;
+        harness.run_steps(3);
+        harness.get_by_label("Update mix…").click();
+        harness.run_steps(5);
+        shot(&mut harness, "update");
+        harness.get_by_label("Update 1 song").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().queue.entries.len(), 1);
+        wait(&mut harness, |app| app.queue.entries[0].state == State::Done);
+        assert!(std::fs::read_to_string(&marker).unwrap().contains(env!("CARGO_PKG_VERSION")));
+        let _ = std::fs::remove_dir_all(backups().unwrap().join("Replaced"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
