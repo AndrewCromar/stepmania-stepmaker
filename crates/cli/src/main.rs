@@ -1,0 +1,161 @@
+use anyhow::{Result, bail};
+use clap::Parser;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use stepmaker::{Audio, Settings, Tags, Tempo, folder_name, is_audio, make_song};
+
+/// Turn audio files into StepMania / Project OutFox songs.
+#[derive(Parser)]
+#[command(name = "stepmaker", version)]
+struct Args {
+    /// Audio files, or folders of them
+    #[arg(required = true)]
+    inputs: Vec<PathBuf>,
+    /// Pack folder; its name is the group shown in the game
+    #[arg(short, long, default_value = "My Songs")]
+    out: PathBuf,
+    /// Set the tempo if the guess is wrong (often half or double)
+    #[arg(long)]
+    bpm: Option<f64>,
+    /// Seconds at which the first measure starts
+    #[arg(long, allow_negative_numbers = true)]
+    first_beat: Option<f64>,
+    /// Shift all arrows by this many ms (positive = later)
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    nudge: f64,
+    /// Folder of isolated vocal tracks with the same file names as the songs
+    #[arg(long)]
+    vocals: Option<PathBuf>,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    artist: Option<String>,
+    #[arg(long)]
+    genre: Option<String>,
+    /// Also write an audio file with a tick on each Hard step
+    #[arg(long)]
+    preview: bool,
+    /// Overwrite songs already made
+    #[arg(long)]
+    force: bool,
+}
+
+fn main() -> ExitCode {
+    match run(&Args::parse()) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("{e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(args: &Args) -> Result<bool> {
+    let mut files = vec![];
+    for input in &args.inputs {
+        if input.is_dir() {
+            find_audio(input, &mut files)?;
+        } else if input.is_file() {
+            files.push(input.clone());
+        } else {
+            bail!("{}: no such file or folder", input.display());
+        }
+    }
+    if files.is_empty() {
+        bail!("no audio files found");
+    }
+    if files.len() > 1 && (args.bpm.is_some() || args.first_beat.is_some() || args.title.is_some()) {
+        bail!("--bpm, --first-beat and --title only make sense for one song at a time");
+    }
+    // A few songs at a time keeps memory use reasonable.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    match make(file, args) {
+                        Ok(report) => println!("{report}"),
+                        Err(e) => {
+                            failed.store(true, Ordering::Relaxed);
+                            println!("FAIL  {}: {e:#}", file.display());
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok(!failed.into_inner())
+}
+
+fn find_audio(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries = std::fs::read_dir(dir)?.map(|e| Ok(e?.path())).collect::<Result<Vec<_>>>()?;
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            find_audio(&path, files)?;
+        } else if is_audio(&path) {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Make one song and describe the result.
+fn make(file: &Path, args: &Args) -> Result<String> {
+    let mut tags = Tags::read(file);
+    for (slot, given) in
+        [(&mut tags.title, &args.title), (&mut tags.artist, &args.artist), (&mut tags.genre, &args.genre)]
+    {
+        if let Some(value) = given {
+            slot.clone_from(value);
+        }
+    }
+    if !args.force && args.out.join(folder_name(&tags)).join("song.sm").exists() {
+        return Ok(format!("skip  {}: already made (use --force to replace it and any edits)", tags.title));
+    }
+    let stem = file.file_stem().unwrap_or_default();
+    let vocals = args.vocals.as_ref().and_then(|dir| {
+        let mut tracks = vec![];
+        find_audio(dir, &mut tracks).ok()?;
+        tracks.into_iter().find(|t| t.file_stem() == Some(stem))
+    });
+    let settings = Settings { bpm: args.bpm, first_beat: args.first_beat, nudge_ms: args.nudge, vocals };
+    let made = make_song(file, &args.out, &tags, &settings)?;
+    let levels: Vec<String> = made.charts.iter().map(|c| format!("{} {}", c.difficulty.name(), c.level)).collect();
+    let mut report = format!("ok    {}: {:.2} BPM, {}", tags.title, made.song.grid.bpm, levels.join(", "));
+    report += match made.song.tempo {
+        Tempo::Steady => "",
+        Tempo::Drifts => "\n      tempo drifts, so BPM changes were added; check the sync by ear",
+        Tempo::Changes => "\n      tempo changes, so the beat was followed; check the sync by ear",
+    };
+    if args.preview {
+        report += &format!("\n      preview: {}", write_preview(&made)?.display());
+    }
+    Ok(report)
+}
+
+/// The song with a tick on every Hard step, to judge sync by ear.
+fn write_preview(made: &stepmaker::Made) -> Result<PathBuf> {
+    let mut audio = Audio::open(&made.folder.join("song.ogg"))?;
+    let rate = audio.rate as f64;
+    let hard = &made.charts[3];
+    let times: Vec<f64> = hard.step_rows().map(|r| made.song.grid.time(r as f64 / hard.rows_per_beat as f64)).collect();
+    for channel in [&mut audio.left, &mut audio.right] {
+        channel.iter_mut().for_each(|s| *s *= 0.6);
+        for t in &times {
+            let start = (t * rate) as usize;
+            for (i, s) in channel.iter_mut().skip(start).take((0.03 * rate) as usize).enumerate() {
+                let t = i as f64 / rate;
+                *s += (0.4 * (std::f64::consts::TAU * 1800.0 * t).sin() * (-t * 160.0).exp()) as f32;
+            }
+        }
+    }
+    let name = made.folder.file_name().unwrap_or_default().to_string_lossy();
+    let path = made.folder.with_file_name(format!("{name} (preview).ogg"));
+    audio.write_ogg(&path)?;
+    Ok(path)
+}

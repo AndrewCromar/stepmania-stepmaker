@@ -1,0 +1,15 @@
+[package]
+name = "stepmaker"
+description = "Turn audio into StepMania / Project OutFox dance charts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+lofty = "0.26"
+rayon = "1.12"
+realfft = "3"
+symphonia = { version = "0.6", features = ["all-codecs", "all-formats"] }
+vorbis_rs = "0.5"

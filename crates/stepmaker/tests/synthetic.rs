@@ -1,0 +1,185 @@
+//! End-to-end checks on synthesised songs whose timing is known exactly.
+
+use std::f64::consts::TAU;
+use stepmaker::*;
+
+const RATE: u32 = 48_000;
+
+struct Synth {
+    bpm: f64,
+    start: f64,
+    seconds: f64,
+    swing: bool,
+    drift: f64,
+}
+
+impl Default for Synth {
+    fn default() -> Self {
+        Synth { bpm: 128.0, start: 0.37, seconds: 60.0, swing: false, drift: 0.0 }
+    }
+}
+
+impl Synth {
+    fn beats(&self) -> usize {
+        ((self.seconds - self.start - 2.0) * self.bpm / 60.0) as usize / 4 * 4
+    }
+
+    fn when(&self, beat: f64) -> f64 {
+        self.start + beat * 60.0 / self.bpm + self.drift * (TAU * beat / self.beats() as f64).sin()
+    }
+
+    /// Drums and chords.
+    fn audio(&self) -> Audio {
+        let rate = RATE as f64;
+        let mut out = vec![0f64; ((self.seconds + 1.0) * rate) as usize];
+        let mut noise = 1u32;
+        let mut hiss = move || {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            noise as f64 / u32::MAX as f64 * 2.0 - 1.0
+        };
+        let mut put = |beat: f64, length: f64, decay: f64, sound: &mut dyn FnMut(f64) -> f64| {
+            let at = (self.when(beat) * rate).round() as usize;
+            for (i, slot) in out.iter_mut().skip(at).take((length * rate) as usize).enumerate() {
+                let t = i as f64 / rate;
+                *slot += sound(t) * (-t * decay).exp();
+            }
+        };
+        let chords = [[220.0, 262.0, 330.0], [175.0, 220.0, 262.0], [262.0, 330.0, 392.0], [196.0, 247.0, 294.0]];
+        for b in 0..self.beats() {
+            let (beat, measure) = (b as f64, b / 4);
+            let quiet = measure % 16 < 4;
+            if b % 2 == 0 || !quiet {
+                let volume = if b % 4 == 0 { 0.9 } else { 0.68 };
+                put(beat, 0.18, 18.0, &mut |t| volume * (TAU * (50.0 * t + 2.0 * (1.0 - (-t * 30.0).exp()))).sin());
+            }
+            if b % 2 == 1 && !quiet {
+                put(beat, 0.14, 28.0, &mut |_| 0.8 * hiss());
+            }
+            let hats: &[f64] = if self.swing { &[1.0 / 3.0, 2.0 / 3.0] } else { &[0.25, 0.5, 0.75] };
+            for f in hats {
+                let mut before = 0.0;
+                put(beat + f, 0.04, 90.0, &mut |_| {
+                    let now = hiss();
+                    0.35 * (now - std::mem::replace(&mut before, now))
+                });
+            }
+            if b % 4 == 0 {
+                for hz in chords[measure % 4] {
+                    put(beat, 240.0 / self.bpm, 3.0, &mut |t| {
+                        let tone: f64 = (1..4).map(|k| (TAU * hz * k as f64 * t).sin() / k as f64).sum();
+                        0.12 * tone * (t * 200.0).min(1.0)
+                    });
+                }
+            }
+        }
+        let peak = out.iter().fold(0f64, |m, v| m.max(v.abs()));
+        let left: Vec<f32> = out.iter().map(|v| (0.5 * v / peak) as f32).collect();
+        Audio { rate: RATE, right: left.clone(), left }
+    }
+
+    /// Analyse the song and check every beat and every chart.
+    fn check(&self, worst_ms: f64) -> Song {
+        let song = Song::analyse(&self.audio(), &Settings::default()).unwrap();
+        let truth: Vec<f64> = (0..self.beats()).map(|b| self.when(b as f64)).collect();
+        let mine: Vec<f64> = (0..song.beats())
+            .map(|b| song.grid.time(b as f64))
+            .filter(|t| *t > truth[0] - 0.05 && *t < truth[truth.len() - 1])
+            .collect();
+        assert!(mine.len() as f64 > 0.85 * truth.len() as f64, "found {} of {} beats", mine.len(), truth.len());
+        for t in mine {
+            let error = truth.iter().map(|b| (b - t).abs()).fold(f64::MAX, f64::min) * 1000.0;
+            assert!(error < worst_ms, "beat at {t:.3} s is {error:.1} ms off");
+        }
+        for difficulty in Difficulty::ALL {
+            let chart = song.chart(difficulty, 7);
+            assert!(chart.steps() > 20, "{difficulty:?} is nearly empty");
+            let mut held = [false; 4];
+            for (row, notes) in &chart.rows {
+                let pressed = notes.iter().filter(|n| matches!(n, Note::Tap | Note::HoldStart)).count();
+                assert!(pressed <= 2, "{difficulty:?} row {row} needs {pressed} feet");
+                for (held, note) in held.iter_mut().zip(notes) {
+                    match note {
+                        Note::None => {}
+                        Note::HoldEnd => assert!(std::mem::take(held), "{difficulty:?} row {row}: hold never began"),
+                        _ => {
+                            assert!(!*held, "{difficulty:?} row {row}: note inside a hold");
+                            *held = *note == Note::HoldStart;
+                        }
+                    }
+                }
+            }
+            assert_eq!(held, [false; 4], "{difficulty:?} hold never ends");
+        }
+        song
+    }
+}
+
+#[test]
+fn steady_song() {
+    let synth = Synth::default();
+    let song = synth.check(5.0);
+    assert_eq!((song.grid.bpm, song.tempo), (128.0, Tempo::Steady));
+    let off = (0..8).map(|m| (synth.when(4.0 * m as f64) - song.grid.time(0.0)).abs()).fold(f64::MAX, f64::min);
+    assert!(off < 0.005, "measures start on the wrong beat");
+}
+
+#[test]
+fn fast_song() {
+    Synth { bpm: 174.0, start: 1.913, ..Default::default() }.check(5.0);
+}
+
+#[test]
+fn slow_song_is_not_doubled() {
+    let song = Synth { bpm: 93.5, start: 0.2, ..Default::default() }.check(5.0);
+    assert!((song.grid.bpm - 93.5).abs() < 0.1);
+}
+
+#[test]
+fn triplet_feel() {
+    let song = Synth { bpm: 140.0, start: 0.5, swing: true, ..Default::default() }.check(5.0);
+    assert_eq!(song.chart(Difficulty::Hard, 0).rows_per_beat, 3);
+}
+
+#[test]
+fn drifting_tempo() {
+    let song = Synth { bpm: 120.0, start: 0.8, seconds: 150.0, drift: 0.12, ..Default::default() }.check(60.0);
+    assert_ne!(song.tempo, Tempo::Steady);
+}
+
+#[test]
+fn settings_override_the_guess() {
+    let audio = Synth::default().audio();
+    let settings = Settings { bpm: Some(64.0), first_beat: Some(0.5), nudge_ms: 20.0, ..Default::default() };
+    let song = Song::analyse(&audio, &settings).unwrap();
+    assert_eq!(song.grid.bpm, 64.0);
+    assert!((song.grid.time(0.0) - 0.52).abs() < 1e-9);
+}
+
+#[test]
+fn unusable_audio_is_an_error_not_a_crash() {
+    let silence = |seconds: usize| {
+        let left = vec![0f32; seconds * RATE as usize];
+        Audio { rate: RATE, right: left.clone(), left }
+    };
+    assert!(Song::analyse(&silence(5), &Settings::default()).is_err());
+    let _ = Song::analyse(&silence(30), &Settings::default());
+}
+
+#[test]
+fn makes_a_complete_song_folder() {
+    let dir = std::env::temp_dir().join(format!("stepmaker-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("03 - Some Band - One; Two.ogg");
+    Synth { seconds: 30.0, ..Default::default() }.audio().write_ogg(&source).unwrap();
+    let tags = Tags::read(&source);
+    assert_eq!((tags.artist.as_str(), tags.title.as_str()), ("Some Band", "One; Two"));
+
+    let made = make_song(&source, &dir.join("Pack"), &tags, &Settings::default()).unwrap();
+    assert_eq!(made.folder, dir.join("Pack/Some Band - One; Two"));
+    let sm = std::fs::read_to_string(made.folder.join("song.sm")).unwrap();
+    assert!(sm.contains("#TITLE:One\\; Two;") && sm.contains("#BPMS:0.000=128.000000;"));
+    assert_eq!(sm.matches("#NOTES:").count(), 5);
+    let copy = Audio::open(&made.folder.join("song.ogg")).unwrap();
+    assert!((copy.seconds() - 31.0).abs() < 0.01);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

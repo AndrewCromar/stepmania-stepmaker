@@ -4,8 +4,7 @@ Turn your own audio files into playable dance songs for
 [Project OutFox](https://projectoutfox.com/) and StepMania.
 
 Give it a song and it finds the beat, then writes five 4-panel difficulties,
-Beginner to Challenge. It's one Python script that runs offline, with no AI
-model to download.
+Beginner to Challenge.
 
 - **Steps follow the singing.** While someone sings, their rhythm leads and the drums fill in.
 - **Arrows follow the melody.** Higher notes lean toward up, lower notes toward down.

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/stepmaker", "crates/cli"]
+
+[workspace.package]
+version = "2.0.0-alpha.1"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/AndrewCromar/stepmania-stepmaker"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# Audio analysis is far too slow unoptimised, even while developing.
+[profile.dev]
+opt-level = 2
