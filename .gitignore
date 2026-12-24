@@ -13,9 +13,5 @@
 *.zip
 My Songs/
 
-__pycache__/
-*.pyc
-.venv/
-
 /target/
 /dist/
