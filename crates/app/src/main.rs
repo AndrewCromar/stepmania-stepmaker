@@ -7,7 +7,7 @@ fn main() -> eframe::Result {
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Stepmaker")
         .with_app_id("stepmania-stepmaker")
-        .with_inner_size([960.0, 640.0])
+        .with_inner_size([860.0, 600.0])
         .with_min_inner_size([720.0, 480.0]);
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };

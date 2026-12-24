@@ -14,6 +14,7 @@ const RED: Color32 = Color32::from_rgb(240, 110, 110);
 enum Picked {
     Songs(Vec<PathBuf>),
     SongsFolder(PathBuf),
+    Output(PathBuf),
 }
 
 enum Action {
@@ -30,6 +31,8 @@ pub struct App {
     mix: String,
     /// Mixes already in the Songs folder.
     mixes: Vec<String>,
+    /// Show every setting instead of making songs as soon as they're added.
+    advanced: bool,
     selected: Option<usize>,
     picked: Option<Receiver<Picked>>,
     cover: Option<(usize, Option<TextureHandle>)>,
@@ -51,7 +54,16 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let queue = Queue::new(move || ctx.request_repaint());
         queue.add(songs);
-        App { queue, mixes: list_mixes(&songs_folder), songs_folder, mix, selected: None, picked: None, cover: None }
+        App {
+            queue,
+            mixes: list_mixes(&songs_folder),
+            songs_folder,
+            mix,
+            advanced: load("advanced").is_some_and(|v| v == "yes"),
+            selected: None,
+            picked: None,
+            cover: None,
+        }
     }
 
     /// Where songs go, if the mix has a usable name.
@@ -87,7 +99,14 @@ impl App {
     }
 
     fn take_news(&mut self, ctx: &egui::Context) {
-        self.queue.update();
+        let new = self.queue.update();
+        if !self.advanced
+            && let Some(pack) = self.pack()
+        {
+            for id in new {
+                self.queue.make(id, &pack, false);
+            }
+        }
         if self.selected.is_none() {
             self.selected = self.queue.entries.first().map(|e| e.id);
         }
@@ -98,6 +117,7 @@ impl App {
                     self.mixes = list_mixes(&folder);
                     self.songs_folder = folder;
                 }
+                Ok(Picked::Output(folder)) => self.set_output(folder),
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(_) => {}
             }
@@ -107,6 +127,106 @@ impl App {
         if !dropped.is_empty() {
             self.queue.add(dropped);
         }
+    }
+
+    /// Use `folder` as the mix. The game wants songs one level below its Songs
+    /// folder, so picking Songs itself keeps the current mix name.
+    fn set_output(&mut self, folder: PathBuf) {
+        let is_songs = folder == self.songs_folder || folder.file_name().is_some_and(|n| n == "Songs");
+        match (folder.parent(), folder.file_name()) {
+            (Some(parent), Some(name)) if !is_songs => {
+                self.mix = name.to_string_lossy().into_owned();
+                self.songs_folder = parent.to_path_buf();
+            }
+            _ => self.songs_folder = folder,
+        }
+        self.mixes = list_mixes(&self.songs_folder);
+    }
+
+    /// The everyday window: choose where songs go, drop them in, done.
+    fn simple(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("output").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Output");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Advanced").clicked() {
+                        self.advanced = true;
+                    }
+                    if ui.add_enabled(self.picked.is_none(), Button::new("Change…")).clicked() {
+                        let start = self.pack().filter(|p| p.is_dir()).unwrap_or(self.songs_folder.clone());
+                        self.pick(ui.ctx(), move || {
+                            let dialog = rfd::FileDialog::new().set_title("Choose where finished songs go");
+                            dialog.set_directory(start).pick_folder().map(Picked::Output)
+                        });
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| match self.pack() {
+                        Some(pack) => drop(ui.add(egui::Label::new(pack.display().to_string()).truncate())),
+                        None => drop(ui.colored_label(RED, "Choose a folder")),
+                    });
+                });
+            });
+            ui.add_space(4.0);
+        });
+        egui::Panel::bottom("input").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(self.picked.is_none(), |ui| {
+                    if ui.button("Input folder…").clicked() {
+                        self.pick_folder(ui.ctx());
+                    }
+                    if ui.button("Pick songs…").clicked() {
+                        self.pick_files(ui.ctx());
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let entries = &self.queue.entries;
+                    let busy = entries.iter().filter(|e| e.busy()).count();
+                    let ready = entries.iter().filter(|e| e.state == State::Ready).count();
+                    if busy > 0 {
+                        ui.label(format!("{} of {} done", entries.len() - busy, entries.len()));
+                        ui.spinner();
+                    } else if ready > 0 {
+                        // Added in the advanced view, or before there was an output folder.
+                        let pack = self.pack();
+                        if ui.add_enabled(pack.is_some(), Button::new(format!("Make {ready} waiting"))).clicked()
+                            && let Some(pack) = pack
+                        {
+                            self.queue.make_all(&pack);
+                        }
+                    } else if !entries.is_empty() {
+                        ui.label("All done");
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.queue.entries.is_empty() {
+                drop_hint(ui, "Steps get made as soon as you let go");
+                return;
+            }
+            egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+                for entry in &self.queue.entries {
+                    let (color, status) = match &entry.state {
+                        State::Ready | State::Waiting => (ui.visuals().weak_text_color(), "waiting"),
+                        State::Working => (AMBER, "making…"),
+                        State::Done => (GREEN, "done"),
+                        State::AlreadyThere => (AMBER, "already there, skipped"),
+                        State::Failed(_) => (RED, "failed"),
+                    };
+                    let below = match &entry.state {
+                        State::Failed(why) => why,
+                        _ => &entry.tags.artist,
+                    };
+                    if song_row(ui, false, &entry.tags.title, below, status, color).double_clicked()
+                        && let Some(made) = &entry.made
+                    {
+                        open(&made.folder);
+                    }
+                }
+            });
+        });
     }
 
     fn mix_bar(&mut self, ui: &mut egui::Ui) {
@@ -127,6 +247,9 @@ impl App {
                 });
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Simple").clicked() {
+                    self.advanced = false;
+                }
                 if ui.add_enabled(self.picked.is_none(), Button::new("Songs folder…")).clicked() {
                     let start = self.songs_folder.clone();
                     self.pick(ui.ctx(), move || {
@@ -179,6 +302,28 @@ impl App {
                 }
             });
         });
+    }
+
+    /// The window with every setting.
+    fn everything(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("mix").show(ui, |ui| {
+            ui.add_space(6.0);
+            self.mix_bar(ui);
+            ui.add_space(4.0);
+        });
+        egui::Panel::bottom("actions").show(ui, |ui| {
+            ui.add_space(6.0);
+            self.bottom_bar(ui);
+            ui.add_space(4.0);
+        });
+        if self.queue.entries.is_empty() {
+            egui::CentralPanel::default().show(ui, |ui| {
+                drop_hint(ui, "MP3, OGG, FLAC, WAV and M4A all work");
+            });
+        } else {
+            egui::Panel::left("songs").default_size(300.0).min_size(200.0).show(ui, |ui| self.list(ui));
+            egui::CentralPanel::default().show(ui, |ui| self.details(ui));
+        }
     }
 
     fn list(&mut self, ui: &mut egui::Ui) {
@@ -401,27 +546,10 @@ fn result(ui: &mut egui::Ui, entry: &Entry, pack: Option<&Path>) -> Option<Actio
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.take_news(&ui.ctx().clone());
-        egui::Panel::top("mix").show(ui, |ui| {
-            ui.add_space(6.0);
-            self.mix_bar(ui);
-            ui.add_space(4.0);
-        });
-        egui::Panel::bottom("actions").show(ui, |ui| {
-            ui.add_space(6.0);
-            self.bottom_bar(ui);
-            ui.add_space(4.0);
-        });
-        if self.queue.entries.is_empty() {
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.add_space(ui.available_height() * 0.4);
-                ui.vertical_centered(|ui| {
-                    ui.heading("Drop songs or folders here");
-                    ui.weak("MP3, OGG, FLAC, WAV and M4A all work");
-                });
-            });
+        if self.advanced {
+            self.everything(ui);
         } else {
-            egui::Panel::left("songs").default_size(300.0).min_size(200.0).show(ui, |ui| self.list(ui));
-            egui::CentralPanel::default().show(ui, |ui| self.details(ui));
+            self.simple(ui);
         }
         if ui.input(|i| !i.raw.hovered_files.is_empty()) {
             let area = ui.ctx().content_rect();
@@ -435,7 +563,16 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("songs folder", self.songs_folder.display().to_string());
         storage.set_string("mix", self.mix.clone());
+        storage.set_string("advanced", if self.advanced { "yes" } else { "no" }.into());
     }
+}
+
+fn drop_hint(ui: &mut egui::Ui, below: &str) {
+    ui.add_space(ui.available_height() * 0.4);
+    ui.vertical_centered(|ui| {
+        ui.heading("Drop songs or folders here");
+        ui.weak(below);
+    });
 }
 
 fn load_cover(ctx: &egui::Context, entry: &Entry) -> Option<TextureHandle> {
@@ -508,18 +645,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn make_a_song_by_clicking() {
-        let dir = std::env::temp_dir().join(format!("stepmaker-window-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("Songs/Old Mix")).unwrap();
+    /// Twenty seconds of clicks at 120 BPM.
+    fn write_song(path: &Path) {
         let mut left = vec![0f32; 44_100 * 20];
         for beat in 0..38 {
             for i in 0..2000 {
                 left[22_050 * beat + 4410 + i] = (i as f32 * 0.09).sin() * (-(i as f32) / 400.0).exp();
             }
         }
+        Audio { rate: 44_100, right: left.clone(), left }.write_ogg(path).unwrap();
+    }
+
+    #[test]
+    fn make_a_song_by_clicking() {
+        let dir = std::env::temp_dir().join(format!("stepmaker-window-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Songs/Old Mix")).unwrap();
         let file = dir.join("Some Band - A Song.ogg");
-        Audio { rate: 44_100, right: left.clone(), left }.write_ogg(&file).unwrap();
+        write_song(&file);
         std::fs::write(dir.join("Some Band - Not Music.mp3"), "nope").unwrap();
 
         let mut harness = Harness::builder().with_size(vec2(960.0, 640.0)).build_eframe(|cc| App::new(cc, vec![]));
@@ -527,6 +669,7 @@ mod tests {
         harness.state_mut().songs_folder = songs.clone();
         harness.state_mut().mixes = list_mixes(&songs);
         harness.state_mut().mix = "Test Mix".into();
+        harness.state_mut().advanced = true;
         harness.run_steps(3);
         shot(&mut harness, "empty");
 
@@ -555,6 +698,47 @@ mod tests {
         // A name that would escape the Songs folder is refused.
         harness.state_mut().mix = "../elsewhere".into();
         assert!(harness.state().pack().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn simple_view_makes_songs_at_once() {
+        let dir = std::env::temp_dir().join(format!("stepmaker-simple-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["One", "Two"] {
+            write_song(&dir.join(format!("Some Band - {name}.ogg")));
+        }
+        std::fs::write(dir.join("Some Band - Not Music.mp3"), "nope").unwrap();
+        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| App::new(cc, vec![]));
+        assert!(!harness.state().advanced, "the simple view must be what opens first");
+        harness.state_mut().set_output(dir.join("Songs/Party"));
+        harness.run_steps(3);
+        shot(&mut harness, "simple-empty");
+        harness.state_mut().queue.add(vec![dir.clone()]);
+        wait(&mut harness, |app| app.queue.entries.len() == 3 && app.queue.entries.iter().all(|e| !e.busy()));
+        shot(&mut harness, "simple-done");
+        harness.get_by_label("All done");
+        for name in ["One", "Two"] {
+            assert!(dir.join(format!("Songs/Party/Some Band - {name}/song.sm")).exists());
+        }
+
+        // Picking the game's Songs folder itself must not scatter songs in it.
+        harness.state_mut().set_output(dir.join("Songs"));
+        assert_eq!(harness.state().pack(), Some(dir.join("Songs/Party")));
+
+        // Songs added in the advanced view wait to be told.
+        harness.get_by_label("Advanced").click();
+        harness.run_steps(3);
+        write_song(&dir.join("Three.ogg"));
+        harness.state_mut().queue.add(vec![dir.join("Three.ogg")]);
+        wait(&mut harness, |app| app.queue.entries.len() == 4);
+        assert_eq!(harness.state().queue.entries[3].state, State::Ready);
+        harness.get_by_label("Simple").click();
+        harness.run_steps(3);
+        harness.get_by_label("Make 1 waiting").click();
+        harness.run_steps(2);
+        wait(&mut harness, |app| app.queue.entries.iter().all(|e| !e.busy()));
+        assert!(dir.join("Songs/Party/Three/song.sm").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

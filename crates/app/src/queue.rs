@@ -126,8 +126,9 @@ impl Queue {
         });
     }
 
-    /// Take in what the worker threads have done.
-    pub fn update(&mut self) {
+    /// Take in what the worker threads have done. Returns songs that are new.
+    pub fn update(&mut self) -> Vec<usize> {
+        let mut new = vec![];
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Found(source, tags) => {
@@ -135,6 +136,7 @@ impl Queue {
                         continue;
                     }
                     self.next_id += 1;
+                    new.push(self.next_id);
                     self.entries.push(Entry {
                         id: self.next_id,
                         source,
@@ -153,6 +155,7 @@ impl Queue {
                 }),
             }
         }
+        new
     }
 
     fn with(&mut self, id: usize, change: impl FnOnce(&mut Entry)) {
@@ -218,6 +221,10 @@ fn find_songs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         if path.is_dir() {
             let mut inside: Vec<PathBuf> =
                 std::fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.path()).collect();
+            // A folder with a chart in it is a finished song, not music to chart.
+            if inside.iter().any(|f| f.extension().is_some_and(|e| e == "sm" || e == "ssc")) {
+                continue;
+            }
             inside.sort();
             found.extend(find_songs(inside));
         } else if is_audio(&path) {
@@ -300,6 +307,9 @@ mod tests {
         wait(&mut queue, idle);
         assert_eq!(queue.entries[one].made.as_ref().unwrap().bpm, 60.0);
         assert!(pack.join("Band - Uno/song.sm").exists() && !pack.join("Band - One").exists());
+
+        // Finished songs aren't picked up as new music.
+        assert!(find_songs(vec![pack.clone()]).is_empty());
 
         // A fresh session must not overwrite what's already in the mix.
         let mut later = Queue::new(|| {});

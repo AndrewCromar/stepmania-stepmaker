@@ -30,9 +30,10 @@ impl Audio {
     /// Read any supported file. Formats without a built-in decoder (Opus, WMA)
     /// go through ffmpeg when it's installed.
     pub fn open(path: &Path) -> Result<Audio> {
-        let audio = decode(path).or_else(|e| {
-            decode_with_ffmpeg(path).map_err(|_| e.context("can't read this audio (installing ffmpeg may help)"))
-        })?;
+        File::open(path)?;
+        let audio = decode(path)
+            .or_else(|_| decode_with_ffmpeg(path))
+            .map_err(|_| anyhow!("not a song it can read (installing ffmpeg may help)"))?;
         if audio.left.is_empty() {
             bail!("the file has no audio in it");
         }
