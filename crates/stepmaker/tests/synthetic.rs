@@ -180,6 +180,14 @@ fn makes_a_complete_song_folder() {
     assert!(sm.contains("#TITLE:One\\; Two;") && sm.contains("#BPMS:0.000=128.000000;"));
     assert_eq!(sm.matches("#NOTES:").count(), 5);
     let copy = Audio::open(&made.folder.join("song.ogg")).unwrap();
+
+    // Covers from the user's own files are used as they are.
+    let tags = Tags { cover: Some((vec![1, 2, 3], "png")), ..tags };
+    let made = make_song(&source, &dir.join("Pack"), &tags, &Settings::default()).unwrap();
+    let sm = std::fs::read_to_string(made.folder.join("song.sm")).unwrap();
+    assert!(sm.contains("#BANNER:cover.png;") && sm.contains("#BACKGROUND:cover.png;"));
+    assert_eq!(std::fs::read(made.folder.join("cover.png")).unwrap(), [1, 2, 3]);
+    assert!(!made.folder.join("banner.jpg").exists());
     assert!((copy.seconds() - 31.0).abs() < 0.01);
     std::fs::remove_dir_all(&dir).unwrap();
 }

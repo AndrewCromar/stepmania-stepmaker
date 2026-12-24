@@ -12,7 +12,8 @@ pub struct Header {
     pub genre: String,
     /// File names, relative to the song's folder.
     pub music: String,
-    pub cover: String,
+    pub banner: String,
+    pub background: String,
     /// Where the song-select preview starts, in seconds.
     pub sample_start: f64,
 }
@@ -24,8 +25,8 @@ pub fn write(header: &Header, grid: &Grid, beats: usize, charts: &[Chart]) -> St
         ("ARTIST", escape(&header.artist)),
         ("GENRE", escape(&header.genre)),
         ("CREDIT", "stepmania-stepmaker".into()),
-        ("BANNER", escape(&header.cover)),
-        ("BACKGROUND", escape(&header.cover)),
+        ("BANNER", escape(&header.banner)),
+        ("BACKGROUND", escape(&header.background)),
         ("MUSIC", escape(&header.music)),
         ("OFFSET", format!("{:.6}", -grid.time(0.0))),
         ("SAMPLESTART", format!("{:.3}", header.sample_start.max(0.0))),

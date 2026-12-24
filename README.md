@@ -43,7 +43,7 @@ then made like any other.
 - This uses [yt-dlp](https://github.com/yt-dlp/yt-dlp). If you don't have it, press
   **Download yt-dlp** once and the app gets the official one and keeps it up to date.
   If you installed it yourself, update it when links stop working.
-- Cover art from links also needs ffmpeg.
+- The video's picture becomes a banner and background that fit the game's wide layout.
 - A playlist link adds every song in it. A link to one song in a playlist adds only that song.
 - Sites sometimes refuse a download for no clear reason, so each song gets up to 10 tries.
   To retry songs that still failed, paste the same link again.

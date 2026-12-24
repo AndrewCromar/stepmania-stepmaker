@@ -184,6 +184,8 @@ pub struct Tags {
     pub genre: String,
     /// Cover art and its file extension.
     pub cover: Option<(Vec<u8>, &'static str)>,
+    /// Make a wide banner and background from the cover, instead of using it as it is.
+    pub wide_art: bool,
 }
 
 impl Tags {

@@ -523,6 +523,7 @@ pub mod tests {
     pub fn fake_downloader(dir: &Path) -> Downloader {
         use std::os::unix::fs::PermissionsExt;
         write_song(&dir.join("music.ogg"));
+        image::RgbImage::from_pixel(320, 180, image::Rgb([200, 60, 60])).save(dir.join("thumbnail.png")).unwrap();
         let script = r#"#!/bin/sh
 here=$(dirname "$0")
 for last; do :; done
@@ -547,6 +548,7 @@ if [ -e "$here/refusals" ]; then
 fi
 while [ "$1" != --output ]; do shift; done
 cp "$here/music.ogg" "$(dirname "$2")/audio.ogg"
+cp "$here/thumbnail.png" "$(dirname "$2")/audio.png"
 echo "{\"title\": \"Band - Song ${last##*/} (Official Video)\"}"
 "#;
         let program = dir.join("yt-dlp");
@@ -574,6 +576,9 @@ echo "{\"title\": \"Band - Song ${last##*/} (Official Video)\"}"
         wait(&mut queue, idle);
         assert!(pack.join("Band - Song 1/song.sm").exists() && pack.join("Band - Song 3/song.ogg").exists());
         assert!(!pack.join("Band - Song 2").exists());
+        let sm = std::fs::read_to_string(pack.join("Band - Song 1/song.sm")).unwrap();
+        assert!(sm.contains("#BANNER:banner.jpg;") && sm.contains("#BACKGROUND:background.jpg;"));
+        assert_eq!(image::image_dimensions(pack.join("Band - Song 1/banner.jpg")).unwrap(), (1024, 320));
 
         // Adding the playlist again only gets what failed.
         std::fs::write(dir.join("fixed"), "").unwrap();

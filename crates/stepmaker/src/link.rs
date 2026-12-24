@@ -1,6 +1,6 @@
 //! Getting songs from links, with yt-dlp doing the downloading.
 
-use crate::{Tags, folder_name};
+use crate::{Tags, art, folder_name};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -179,9 +179,7 @@ impl Downloader {
             c.args(["--match-filters", "!is_live & duration<=?3600"]);
             c.args(["--print", "%(.{title,track,artist,channel,uploader,genre})j"]);
             c.args(["--output", &format!("{folder}/audio.%(ext)s")]);
-            if has_ffmpeg() {
-                c.args(["--write-thumbnail", "--convert-thumbnails", "jpg"]);
-            }
+            c.arg("--write-thumbnail");
         })?;
         let files: Vec<PathBuf> = std::fs::read_dir(own.path())?.flatten().map(|e| e.path()).collect();
         let is_picture = |p: &Path| {
@@ -197,8 +195,9 @@ impl Downloader {
         if tags.title.is_empty() {
             tags.title = "Untitled".into();
         }
-        let picture = files.iter().find(|p| p.extension().is_some_and(|e| e == "jpg"));
-        tags.cover = picture.and_then(|p| std::fs::read(p).ok()).map(|bytes| (bytes, "jpg"));
+        let thumbnail = files.iter().find(|p| is_picture(p)).and_then(|p| std::fs::read(p).ok());
+        tags.cover = thumbnail.and_then(|bytes| art::cover(&bytes).ok()).map(|bytes| (bytes, "jpg"));
+        tags.wide_art = true;
 
         let extension = audio.extension().unwrap_or_default().to_string_lossy();
         let named = own.path().join(format!("{}.{extension}", folder_name(&tags)));
@@ -262,13 +261,6 @@ fn matches_sum(bytes: &[u8], sums: &str, file: &str) -> bool {
 pub fn is_link(text: &str) -> bool {
     let rest = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://"));
     rest.is_some_and(|r| !r.is_empty() && !r.contains(char::is_whitespace))
-}
-
-fn has_ffmpeg() -> bool {
-    let mut command = Command::new("ffmpeg");
-    command.arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    hide_console(&mut command);
-    command.status().is_ok_and(|s| s.success())
 }
 
 /// Keep a black console window from flashing up behind the app.

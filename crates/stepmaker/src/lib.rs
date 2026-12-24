@@ -12,6 +12,7 @@
 //!
 //! [`make_song`] does everything from an audio file to a finished song folder.
 
+mod art;
 mod audio;
 mod charts;
 mod dsp;
@@ -144,8 +145,14 @@ pub fn make_song(source: &Path, pack: &Path, tags: &Tags, settings: &Settings) -
         ..Default::default()
     };
     if let Some((bytes, ext)) = &tags.cover {
-        header.cover = format!("cover.{ext}");
-        std::fs::write(folder.join(&header.cover), bytes)?;
+        let cover = format!("cover.{ext}");
+        std::fs::write(folder.join(&cover), bytes)?;
+        (header.banner, header.background) = (cover.clone(), cover);
+        if let Some(Ok((banner, background))) = tags.wide_art.then(|| art::banner_and_background(bytes)) {
+            (header.banner, header.background) = ("banner.jpg".into(), "background.jpg".into());
+            std::fs::write(folder.join(&header.banner), banner)?;
+            std::fs::write(folder.join(&header.background), background)?;
+        }
     }
     // Written last, so a folder with a chart in it is always complete.
     std::fs::write(folder.join("song.sm"), sm::write(&header, &song.grid, song.beats(), &charts))?;
