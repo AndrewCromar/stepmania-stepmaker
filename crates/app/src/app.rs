@@ -61,6 +61,8 @@ pub struct App {
     selected: Option<usize>,
     picked: Option<Receiver<Picked>>,
     cover: Option<(usize, Option<TextureHandle>)>,
+    /// Leave new songs as long as they are.
+    full_length: bool,
     /// The question about updating a mix, while it's open.
     update: Option<Update>,
 }
@@ -92,6 +94,7 @@ impl App {
             selected: None,
             picked: None,
             cover: None,
+            full_length: load("full length").is_some_and(|v| v == "yes"),
             update: None,
         }
     }
@@ -132,6 +135,9 @@ impl App {
         let new = self.queue.update();
         if self.cover.as_ref().is_some_and(|(shown, _)| new.contains(shown)) {
             self.cover = None;
+        }
+        for entry in self.queue.entries.iter_mut().filter(|e| new.contains(&e.id)) {
+            entry.settings.full_length = self.full_length;
         }
         if !self.advanced
             && let Some(pack) = self.pack()
@@ -403,6 +409,9 @@ impl App {
         let to_make = pack.as_ref().map_or(0, |p| self.queue.entries.iter().filter(|e| e.wants_making(p)).count());
         let busy = self.queue.entries.iter().filter(|e| e.busy()).count();
         ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.link_box(ui));
+        });
+        ui.horizontal(|ui| {
             ui.add_enabled_ui(self.picked.is_none(), |ui| {
                 if ui.button("Add songs…").clicked() {
                     self.pick_files(ui.ctx());
@@ -413,6 +422,11 @@ impl App {
             });
             if ui.add_enabled(self.queue.entries.iter().any(|e| !e.busy()), Button::new("Clear list")).clicked() {
                 self.queue.entries.retain(Entry::busy);
+            }
+            if ui.checkbox(&mut self.full_length, "Full length").on_hover_text("Don't shorten long songs").changed() {
+                for entry in self.queue.entries.iter_mut().filter(|e| !e.busy()) {
+                    entry.settings.full_length = self.full_length;
+                }
             }
             let update = Button::new("Update mix…");
             if ui.add_enabled(pack.is_some(), update).on_hover_text("Make this mix's songs again").clicked() {
@@ -437,7 +451,6 @@ impl App {
                     ui.label(format!("{busy} to go"));
                     ui.spinner();
                 }
-                self.link_box(ui);
             });
         });
     }
@@ -454,7 +467,8 @@ impl App {
                 ui.label("There's nothing to update.");
             } else {
                 ui.label(format!("{} made by an earlier version will get new steps.", songs(update.old.len())));
-                ui.label("The music and pictures stay, and the old versions are kept as backups.");
+                ui.label("Songs over 2:30 also get shorter, to about 2 minutes. The old versions are kept as backups.");
+                ui.checkbox(&mut self.full_length, "Keep full length");
             }
             for (count, why) in [
                 (update.current, "already up to date"),
@@ -486,7 +500,7 @@ impl App {
         if let Some(update) = self.update.take()
             && answer == Some(true)
         {
-            self.queue.remake(&update.old, &update.pack);
+            self.queue.remake(&update.old, &update.pack, self.full_length);
         }
     }
 
@@ -546,7 +560,11 @@ impl App {
         if self.cover.as_ref().is_none_or(|(shown, _)| *shown != id) {
             self.cover = Some((id, load_cover(ui.ctx(), entry)));
         }
-        let mut action = None;
+        // Below the scrolling part, so they can always be reached.
+        let action = egui::Panel::bottom("song actions")
+            .show_separator_line(false)
+            .show(ui, |ui| song_buttons(ui, entry, pack.is_some()))
+            .inner;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 if let Some((_, Some(cover))) = &self.cover {
@@ -571,7 +589,7 @@ impl App {
             ui.separator();
             timing(ui, &mut entry.settings);
             ui.separator();
-            action = result(ui, entry, pack.as_deref());
+            result(ui, entry);
         });
         match (action, pack) {
             (Some(Action::Make(id)), Some(pack)) => self.queue.make(id, &pack, false),
@@ -631,7 +649,7 @@ fn timing(ui: &mut egui::Ui, settings: &mut Settings) {
             || settings.nudge_ms != 0.0
             || settings.bpm.is_some();
         if changed && ui.small_button("Reset").clicked() {
-            *settings = Settings::default();
+            *settings = Settings { full_length: settings.full_length, ..Default::default() };
         }
     });
     egui::Grid::new("timing").num_columns(2).spacing(vec2(16.0, 10.0)).show(ui, |ui| {
@@ -679,11 +697,7 @@ fn timing(ui: &mut egui::Ui, settings: &mut Settings) {
 }
 
 /// How it went, and what can be done next.
-fn result(ui: &mut egui::Ui, entry: &Entry, pack: Option<&Path>) -> Option<Action> {
-    let mut action = None;
-    if let State::Failed(why) = &entry.state {
-        ui.colored_label(RED, format!("Couldn't {} this song: {why}", if entry.unfetched() { "get" } else { "make" }));
-    }
+fn result(ui: &mut egui::Ui, entry: &Entry) {
     if let State::AlreadyThere(existing) = entry.state {
         ui.label("This mix already has a song with this name, so it was left alone.");
         match existing {
@@ -696,6 +710,11 @@ fn result(ui: &mut egui::Ui, entry: &Entry, pack: Option<&Path>) -> Option<Actio
     if let Some(made) = &entry.made {
         ui.horizontal(|ui| {
             ui.strong(format!("{:.2} BPM", made.bpm));
+            let clock = |s: f64| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
+            ui.label(match made.cut_from {
+                Some(before) => format!("{}, shortened from {}", clock(made.seconds), clock(before)),
+                None => clock(made.seconds),
+            });
             match made.tempo {
                 Tempo::Steady => {}
                 Tempo::Drifts => drop(ui.colored_label(AMBER, "The tempo drifts, so check the sync")),
@@ -715,9 +734,15 @@ fn result(ui: &mut egui::Ui, entry: &Entry, pack: Option<&Path>) -> Option<Actio
             }
         });
     }
-    ui.add_space(4.0);
+}
+
+fn song_buttons(ui: &mut egui::Ui, entry: &Entry, has_pack: bool) -> Option<Action> {
+    let mut action = None;
+    if let State::Failed(why) = &entry.state {
+        ui.colored_label(RED, format!("Couldn't {} this song: {why}", if entry.unfetched() { "get" } else { "make" }));
+    }
     ui.horizontal(|ui| {
-        let can = pack.is_some() && !entry.busy();
+        let can = has_pack && !entry.busy();
         if matches!(entry.state, State::AlreadyThere(_)) {
             if ui.add_enabled(can, Button::new("Replace it")).clicked() {
                 action = Some(Action::Replace(entry.id));
@@ -765,6 +790,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("songs folder", self.songs_folder.display().to_string());
         storage.set_string("mix", self.mix.clone());
+        storage.set_string("full length", if self.full_length { "yes" } else { "no" }.into());
         storage.set_string("advanced", if self.advanced { "yes" } else { "no" }.into());
     }
 }

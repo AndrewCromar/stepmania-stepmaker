@@ -87,6 +87,7 @@ pub fn reopen(folder: &Path) -> Result<(PathBuf, Tags, Settings)> {
         settings.first_beat = m["first_beat"].as_f64();
         settings.shift_beats = m["shift_beats"].as_i64().unwrap_or(0) as i32;
         settings.nudge_ms = m["nudge_ms"].as_f64().unwrap_or(0.0);
+        settings.full_length = m["full_length"].as_bool().unwrap_or(false);
         settings.speed = match m["speed"].as_str() {
             Some("half") => Speed::Half,
             Some("double") => Speed::Double,
@@ -166,6 +167,7 @@ pub(crate) fn mark(folder: &Path, sm: &str, settings: &Settings, sped: Speed) ->
         "speed": speed,
         "shift_beats": settings.shift_beats,
         "nudge_ms": settings.nudge_ms,
+        "full_length": settings.full_length,
     });
     write(&folder.join(MARKER), format!("{notes:#}\n").as_bytes())
 }

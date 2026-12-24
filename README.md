@@ -54,6 +54,11 @@ then made like any other.
 MP3, OGG, FLAC, WAV and M4A work as they are. Opus and WMA need
 [ffmpeg](https://ffmpeg.org/download.html) installed.
 
+Songs over 2:30 are shortened to about 2 minutes. Where possible it skips from one
+part to a later one that sounds the same, so the song keeps its intro and ending;
+otherwise it fades out after a section. Tick **Full length** in **Advanced** to turn
+that off.
+
 Title, artist, genre and cover art come from the file's tags. If there are
 none, a name like `Artist - Title.mp3` works too.
 

@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use stepmaker::{
-    Audio, Downloader, Settings, Speed, TRIES, Tags, Tempo, Track, back_up, backup_folder, existing_song, folder_name,
-    is_audio, is_link, make_song, may_pass, pause_after,
+    Audio, Cut, Downloader, Settings, Speed, TRIES, Tags, Tempo, Track, back_up, backup_folder, existing_song,
+    folder_name, is_audio, is_link, make_song, may_pass, pause_after,
 };
 
 /// Turn audio files into StepMania / Project OutFox songs.
@@ -28,6 +28,9 @@ struct Args {
     /// Halve the detected tempo, if arrows fly
     #[arg(long)]
     half: bool,
+    /// Leave long songs as long as they are, instead of making them about 2 minutes
+    #[arg(long)]
+    full_length: bool,
     /// Seconds at which the first measure starts
     #[arg(long, allow_negative_numbers = true)]
     first_beat: Option<f64>,
@@ -186,6 +189,7 @@ fn make(song: &Source, downloads: &Downloads, args: &Args) -> Result<String> {
         speed,
         nudge_ms: args.nudge,
         vocals,
+        full_length: args.full_length,
         ..Default::default()
     };
     let made = make_song(&file, &args.out, &tags, &settings)?;
@@ -196,6 +200,14 @@ fn make(song: &Source, downloads: &Downloads, args: &Args) -> Result<String> {
         Tempo::Drifts => "\n      tempo drifts, so BPM changes were added; check the sync by ear",
         Tempo::Changes => "\n      tempo changes, so the beat was followed; check the sync by ear",
     };
+    if let Some((cut, before)) = made.cut {
+        let clock = |s: f64| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
+        let how = match cut {
+            Cut::Skip { from, to } => format!("skips from {} to {}", clock(from), clock(to)),
+            Cut::Fade { to, .. } => format!("fades out at {}", clock(to)),
+        };
+        report += &format!("\n      shortened from {} to {}: {how}", clock(before), clock(made.seconds));
+    }
     if args.preview {
         report += &format!("\n      preview: {}", write_preview(&made)?.display());
     }

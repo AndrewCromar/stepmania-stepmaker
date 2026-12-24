@@ -186,6 +186,14 @@ impl Grid {
         Grid { bpm, start, bends: None }
     }
 
+    /// A grid whose beats fall at exactly these times.
+    pub(crate) fn following(times: &[f64]) -> Grid {
+        let period = median(&times.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>());
+        let beats: Vec<f64> = (0..times.len()).map(|k| k as f64).collect();
+        let bends = times.iter().zip(&beats).map(|(t, k)| t - (times[0] + k * period)).collect();
+        Grid { bpm: 60.0 / period, start: times[0], bends: Some((beats, bends)) }
+    }
+
     pub fn time(&self, beat: f64) -> f64 {
         let bend = self.bends.as_ref().map_or(0.0, |(b, d)| interp(beat, b, d));
         self.start + beat * 60.0 / self.bpm + bend
@@ -482,11 +490,7 @@ pub fn find_grid(x: &[f32], on: &Onsets, duration: f64, settings: &Settings) -> 
         if now < 0.85 {
             let found = track_beats(&mix, bpm);
             if found.len() > 32 && on_beat(&mix, &found) > now + 0.1 {
-                let gaps: Vec<f64> = found.windows(2).map(|w| w[1] - w[0]).collect();
-                let period = median(&gaps);
-                let beats: Vec<f64> = (0..found.len()).map(|k| k as f64).collect();
-                let devs = found.iter().zip(&beats).map(|(t, k)| t - (found[0] + k * period)).collect();
-                grid = Grid { bpm: 60.0 / period, start: found[0], bends: Some((beats, devs)) };
+                grid = Grid::following(&found);
                 tempo = Tempo::Changes;
             }
         }

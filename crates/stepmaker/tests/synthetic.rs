@@ -209,3 +209,29 @@ fn half_and_double_speed_keep_the_beat() {
     let shifted = Song::analyse(&audio, &Settings { shift_beats: 1, ..Default::default() }).unwrap();
     assert!((shifted.grid.time(0.0) - normal.grid.time(1.0)).abs() < 1e-9);
 }
+
+#[test]
+fn long_songs_are_shortened_on_the_beat() {
+    for drift in [0.0, 0.12] {
+        let synth = Synth { bpm: 120.0, start: 0.8, seconds: 230.0, drift, ..Default::default() };
+        let (audio, settings) = (synth.audio(), Settings::default());
+        let song = Song::analyse(&audio, &settings).unwrap();
+        let (short, cut_audio, cut) = song.shorten(&audio, &settings).unwrap().expect("a long song wasn't shortened");
+        assert!((95.0..=140.0).contains(&cut_audio.seconds()), "it became {} s", cut_audio.seconds());
+        let Cut::Skip { from, to } = cut else { panic!("a repeating song should skip a part, not {cut:?}") };
+        assert!((audio.seconds() - cut_audio.seconds() - (to - from)).abs() < 0.001);
+        // Every beat of the short version is a beat of the song, on both sides of the seam.
+        for b in 0..short.beats() {
+            let t = short.grid.time(b as f64);
+            let original = if t < from - 0.01 { t } else { t + to - from };
+            let error =
+                (0..song.beats() + 8).map(|k| (song.grid.time(k as f64) - original).abs()).fold(f64::MAX, f64::min);
+            assert!(error < 0.002, "beat {b} is {:.1} ms off", error * 1000.0);
+        }
+        let last = short.chart(Difficulty::Hard, 1).step_rows().last().unwrap();
+        assert!(short.grid.time(last as f64 / 4.0) < cut_audio.seconds(), "there are steps after the end");
+    }
+    let normal = Synth { seconds: 100.0, ..Default::default() }.audio();
+    let song = Song::analyse(&normal, &Settings::default()).unwrap();
+    assert!(song.shorten(&normal, &Settings::default()).unwrap().is_none());
+}

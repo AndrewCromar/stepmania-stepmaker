@@ -15,6 +15,7 @@
 mod art;
 mod audio;
 mod charts;
+mod cut;
 mod dsp;
 mod existing;
 mod lead;
@@ -25,6 +26,7 @@ mod tempo;
 
 pub use audio::{Audio, EXTENSIONS, Tags, is_audio};
 pub use charts::{Chart, Difficulty, Note, Row};
+pub use cut::{Cut, LONG};
 pub use existing::{Existing, back_up, backup_folder, existing_song, reopen, songs_in};
 pub use link::{Downloader, TRIES, Track, is_link, may_pass, pause_after};
 pub use tempo::{Grid, Tempo};
@@ -47,6 +49,8 @@ pub struct Settings {
     pub shift_beats: i32,
     /// Move every arrow later (or earlier, if negative) by this many ms.
     pub nudge_ms: f64,
+    /// Leave long songs as long as they are.
+    pub full_length: bool,
     /// An isolated vocal track for the steps to follow.
     pub vocals: Option<PathBuf>,
 }
@@ -73,17 +77,10 @@ impl Song {
     pub fn analyse(audio: &Audio, settings: &Settings) -> Result<Song> {
         audio::check_length(audio)?;
         ensure!(settings.bpm.is_none_or(|b| (20.0..=999.0).contains(&b)), "BPM must be between 20 and 999");
-        let audio = audio.resampled(audio::RATE);
-        let (mono, duration) = (audio.mono(), audio.seconds());
-        let vocals = match &settings.vocals {
-            Some(p) => Some(Audio::open(p).context("reading the vocal track")?.resampled(audio::RATE)),
-            None => None,
-        };
-        let (on, lead) = rayon::join(
-            || tempo::Onsets::new(&mono),
-            || lead::Lead::new(vocals.as_ref().unwrap_or(&audio), vocals.is_some()),
-        );
-        let (mut grid, mut tempo) = tempo::find_grid(&mono, &on, duration, settings);
+        let heard = Heard::new(audio, open_vocals(settings)?.as_ref());
+        let Heard { mono, on, duration, .. } = &heard;
+        let duration = *duration;
+        let (mut grid, mut tempo) = tempo::find_grid(mono, on, duration, settings);
         let mut speed = settings.speed;
         if let (Some(like), None, Speed::AsDetected) = (settings.like_bpm, settings.bpm, speed) {
             let off = |factor: f64| (grid.bpm * factor / like).log2().abs();
@@ -93,14 +90,24 @@ impl Song {
                 }
             }
             if speed != Speed::AsDetected {
-                (grid, tempo) = tempo::find_grid(&mono, &on, duration, &Settings { speed, ..settings.clone() });
+                (grid, tempo) = tempo::find_grid(mono, on, duration, &Settings { speed, ..settings.clone() });
             }
         }
         grid.shift(settings.shift_beats as f64);
         grid.start += settings.nudge_ms / 1000.0;
         ensure!(grid.beats_until(duration) >= 16, "there's too little music after the first beat");
-        let outline = charts::Outline::new(&mono, &on, &lead, &grid, duration);
+        let outline = heard.outline(&grid);
         Ok(Song { grid, tempo, speed, outline })
+    }
+
+    /// A version of about two minutes, with its audio. `None` if the song isn't
+    /// long. Takes the audio and settings the song was analysed with.
+    pub fn shorten(&self, audio: &Audio, settings: &Settings) -> Result<Option<(Song, Audio, Cut)>> {
+        let Some((cut, grid)) = cut::plan(&self.outline, &self.grid, audio.seconds()) else { return Ok(None) };
+        let short = cut.apply(audio);
+        let vocals = open_vocals(settings)?.map(|v| cut.apply(&v));
+        let outline = Heard::new(&short, vocals.as_ref()).outline(&grid);
+        Ok(Some((Song { grid, tempo: self.tempo, speed: self.speed, outline }, short, cut)))
     }
 
     /// The same `seed` always gives the same arrows.
@@ -119,11 +126,43 @@ impl Song {
     }
 }
 
+fn open_vocals(settings: &Settings) -> Result<Option<Audio>> {
+    settings.vocals.as_ref().map(|p| Audio::open(p).context("reading the vocal track")).transpose()
+}
+
+/// What charts are built from, before the beat is known.
+struct Heard {
+    mono: Vec<f32>,
+    duration: f64,
+    on: tempo::Onsets,
+    lead: lead::Lead,
+}
+
+impl Heard {
+    fn new(audio: &Audio, vocals: Option<&Audio>) -> Heard {
+        let audio = audio.resampled(audio::RATE);
+        let (mono, isolated) = (audio.mono(), vocals.map(|v| v.resampled(audio::RATE)));
+        let (on, lead) = rayon::join(
+            || tempo::Onsets::new(&mono),
+            || lead::Lead::new(isolated.as_ref().unwrap_or(&audio), isolated.is_some()),
+        );
+        Heard { duration: audio.seconds(), mono, on, lead }
+    }
+
+    fn outline(&self, grid: &Grid) -> charts::Outline {
+        charts::Outline::new(&self.mono, &self.on, &self.lead, grid, self.duration)
+    }
+}
+
 /// A finished song on disk.
 pub struct Made {
     pub folder: PathBuf,
     pub song: Song,
     pub charts: Vec<Chart>,
+    /// Length in seconds.
+    pub seconds: f64,
+    /// How it was shortened, if it was, and how long it used to be.
+    pub cut: Option<Shortened>,
 }
 
 /// Folder a song goes in, inside its pack.
@@ -147,32 +186,43 @@ pub fn make_song(source: &Path, pack: &Path, tags: &Tags, settings: &Settings) -
     make_song_in(source, &pack.join(folder_name(tags)), tags, settings)
 }
 
+/// How a song was shortened, and its length before.
+pub type Shortened = (Cut, f64);
+
+/// Analyse a song, shorten it if it's long, and write its music to `to`.
+fn make_audio(source: &Path, audio: Audio, to: &Path, settings: &Settings) -> Result<(Song, Audio, Option<Shortened>)> {
+    let write = |audio: &Audio| audio.write_ogg(to).context("writing song.ogg");
+    if audio.seconds() > LONG && !settings.full_length {
+        let song = Song::analyse(&audio, settings)?;
+        if let Some((song, short, cut)) = song.shorten(&audio, settings)? {
+            write(&short)?;
+            return Ok((song, short, Some((cut, audio.seconds()))));
+        }
+        write(&audio)?;
+        return Ok((song, audio, None));
+    }
+    // Music that's already in the right form isn't squeezed a second time.
+    if audio::is_stereo_vorbis(source) {
+        std::fs::copy(source, to).context("writing song.ogg")?;
+        return Ok((Song::analyse(&audio, settings)?, audio, None));
+    }
+    let (song, written) = rayon::join(|| Song::analyse(&audio, settings), || write(&audio));
+    written?;
+    Ok((song?, audio, None))
+}
+
 /// Make a song in exactly this folder. Without a cover, art already there is kept.
 pub fn make_song_in(source: &Path, folder: &Path, tags: &Tags, settings: &Settings) -> Result<Made> {
     let audio = Audio::open(source)?;
     audio::check_length(&audio)?;
     std::fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
-    let (song, written) = rayon::join(
-        || Song::analyse(&audio, settings),
-        || -> Result<()> {
-            let new = folder.join("song.new");
-            // Music that's already in the right form isn't squeezed a second time.
-            if audio::is_stereo_vorbis(source) {
-                std::fs::copy(source, &new)?;
-            } else {
-                audio.write_ogg(&new)?
-            }
-            Ok(())
-        },
-    );
-    let (song, written) = match (song, written.context("writing song.ogg")) {
-        (Ok(song), Ok(())) => (song, folder.join("song.new")),
-        (song, written) => {
-            let _ = std::fs::remove_file(folder.join("song.new"));
-            return Err(song.err().or(written.err()).unwrap());
-        }
-    };
-    std::fs::rename(written, folder.join("song.ogg")).context("writing song.ogg")?;
+    let new = folder.join("song.new");
+    let result = make_audio(source, audio, &new, settings);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    let (song, audio, cut) = result?;
+    std::fs::rename(new, folder.join("song.ogg")).context("writing song.ogg")?;
     let seed = seed_for(&tags.title);
     let charts: Vec<Chart> = Difficulty::ALL.iter().map(|d| song.chart(*d, seed)).collect();
 
@@ -202,5 +252,5 @@ pub fn make_song_in(source: &Path, folder: &Path, tags: &Tags, settings: &Settin
     let sm = sm::write(&header, &song.grid, song.beats(), &charts);
     existing::write(&folder.join("song.sm"), sm.as_bytes())?;
     existing::mark(folder, &sm, settings, song.speed)?;
-    Ok(Made { folder: folder.to_path_buf(), song, charts })
+    Ok(Made { folder: folder.to_path_buf(), song, charts, seconds: audio.seconds(), cut })
 }

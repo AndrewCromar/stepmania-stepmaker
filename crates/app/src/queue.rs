@@ -55,6 +55,9 @@ pub struct Made {
     pub folder: PathBuf,
     pub bpm: f64,
     pub tempo: Tempo,
+    /// Length in seconds, and what it was before it was shortened.
+    pub seconds: f64,
+    pub cut_from: Option<f64>,
     /// Difficulty, level and number of steps.
     pub charts: Vec<(Difficulty, u32, usize)>,
 }
@@ -85,7 +88,11 @@ impl Entry {
 }
 
 fn same_settings(a: &Settings, b: &Settings) -> bool {
-    a.bpm == b.bpm && a.speed == b.speed && a.shift_beats == b.shift_beats && a.nudge_ms == b.nudge_ms
+    a.bpm == b.bpm
+        && a.speed == b.speed
+        && a.shift_beats == b.shift_beats
+        && a.nudge_ms == b.nudge_ms
+        && a.full_length == b.full_length
 }
 
 struct Job {
@@ -444,14 +451,15 @@ impl Queue {
     }
 
     /// Make finished songs again, each from its own folder.
-    pub fn remake(&mut self, folders: &[PathBuf], pack: &Path) {
+    pub fn remake(&mut self, folders: &[PathBuf], pack: &Path, full_length: bool) {
         for folder in folders {
             self.entries.retain(|e| e.busy() || e.home.as_ref() != Some(folder));
             if self.entries.iter().any(|e| e.home.as_ref() == Some(folder)) {
                 continue;
             }
             match reopen(folder) {
-                Ok((music, tags, settings)) => {
+                Ok((music, tags, mut settings)) => {
+                    settings.full_length |= full_length;
                     let id = self.push(music, None, tags, State::Ready);
                     self.with(id, |e| (e.home, e.settings) = (Some(folder.clone()), settings));
                     self.make(id, pack, true);
@@ -515,6 +523,8 @@ fn run(job: Job) -> Result<Outcome> {
         folder: made.folder,
         bpm: made.song.grid.bpm,
         tempo: made.song.tempo,
+        seconds: made.seconds,
+        cut_from: made.cut.map(|(_, seconds)| seconds),
         charts: made.charts.iter().map(|c| (c.difficulty, c.level, c.steps())).collect(),
     }))
 }
@@ -776,7 +786,7 @@ echo "{\"title\": \"Band - Song ${last##*/} (Official Video)\"}"
         std::fs::write(uno.join("song.sm"), sm.replace("#BANNER:;", "#BANNER:art.png;")).unwrap();
         let music = std::fs::read(uno.join("song.ogg")).unwrap();
         let mut remade = Queue::new(|| {});
-        remade.remake(std::slice::from_ref(&uno), &pack);
+        remade.remake(std::slice::from_ref(&uno), &pack, false);
         wait(&mut remade, idle);
         assert_eq!(remade.entries[0].state, State::Done);
         assert_eq!(remade.entries[0].made.as_ref().unwrap().bpm, 60.0, "its corrected speed was lost");

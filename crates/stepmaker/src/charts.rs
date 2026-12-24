@@ -93,7 +93,9 @@ pub struct Outline {
     lead: LeadRows,
     /// Per measure, 0 to 1.
     sung: Vec<f64>,
-    energy: Vec<f64>,
+    pub(crate) energy: Vec<f64>,
+    /// Describes each measure's harmony, rhythm and lead, to compare them.
+    features: Vec<Vec<f64>>,
     /// The earlier measure each one repeats.
     source: Vec<Option<usize>>,
     /// First and last rows that may hold a note.
@@ -138,8 +140,14 @@ impl Outline {
 
         let lead = lead.at(&times);
         let sung = lead.clear.chunks(per).map(|c| (mean(c) * 1.6).clamp(0.0, 1.0)).collect();
-        let source = find_repeats(x, grid, &strength, &lead.onset, per, measures);
-        Outline { sub, beats, strength, lead, sung, energy, source, first, last }
+        let features = describe(x, grid, &strength, &lead.onset, per, measures);
+        let source = find_repeats(&features);
+        Outline { sub, beats, strength, lead, sung, energy, features, source, first, last }
+    }
+
+    /// How much two measures sound the same: 1 is identical, 0 unrelated.
+    pub(crate) fn alike(&self, a: usize, b: usize) -> f64 {
+        alike(&self.features, a, b)
     }
 
     pub fn beats(&self) -> usize {
@@ -346,15 +354,8 @@ impl Outline {
     }
 }
 
-/// For each measure, the earlier measure it repeats.
-fn find_repeats(
-    x: &[f32],
-    grid: &Grid,
-    strength: &[f64],
-    lead: &[f64],
-    per: usize,
-    measures: usize,
-) -> Vec<Option<usize>> {
+/// Numbers that say what each measure sounds like.
+fn describe(x: &[f32], grid: &Grid, strength: &[f64], lead: &[f64], per: usize, measures: usize) -> Vec<Vec<f64>> {
     let when: Vec<f64> = (0..=measures * 4).map(|b| grid.time(b as f64)).collect();
     let harmony: Vec<Vec<f64>> = chroma(x, &when).chunks(4).map(|c| c.concat()).collect();
     let rows = |v: &[f64]| -> Vec<Vec<f64>> { v.chunks(per).map(<[f64]>::to_vec).collect() };
@@ -376,8 +377,16 @@ fn find_repeats(
         let norm = f.iter().map(|v| v * v).sum::<f64>().sqrt() + 1e-9;
         f.iter_mut().for_each(|v| *v /= norm);
     }
-    let alike = |a: usize, b: usize| features[a].iter().zip(&features[b]).map(|(p, q)| p * q).sum::<f64>();
+    features
+}
 
+fn alike(features: &[Vec<f64>], a: usize, b: usize) -> f64 {
+    features[a].iter().zip(&features[b]).map(|(p, q)| p * q).sum()
+}
+
+/// For each measure, the earlier measure it repeats.
+fn find_repeats(features: &[Vec<f64>]) -> Vec<Option<usize>> {
+    let (measures, alike) = (features.len(), |a, b| alike(features, a, b));
     let mut source: Vec<Option<usize>> = vec![None; measures];
     let mut m = 4;
     while m < measures {
