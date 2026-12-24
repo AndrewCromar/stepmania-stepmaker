@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use stepmaker::{Audio, Downloader, Settings, Speed, Tags, Tempo, Track, folder_name, is_audio, is_link, make_song};
+use stepmaker::{
+    Audio, Downloader, Settings, Speed, TRIES, Tags, Tempo, Track, folder_name, is_audio, is_link, make_song, may_pass,
+    pause_after,
+};
 
 /// Turn audio files into StepMania / Project OutFox songs.
 #[derive(Parser)]
@@ -76,7 +79,7 @@ fn run(args: &Args) -> Result<bool> {
     let mut tracks = vec![];
     for input in &args.inputs {
         if let Some(link) = input.to_str().filter(|i| is_link(i)) {
-            tracks.extend(downloads.downloader.list(link).with_context(|| link.to_string())?);
+            tracks.extend(patiently(|| downloads.downloader.list(link)).with_context(|| link.to_string())?);
         } else if input.is_dir() {
             find_audio(input, &mut files)?;
         } else if input.is_file() {
@@ -118,6 +121,18 @@ fn run(args: &Args) -> Result<bool> {
     Ok(!failed.into_inner())
 }
 
+/// Try again for a while when a site turns us away for the moment.
+fn patiently<T>(mut get: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 1;
+    loop {
+        match get() {
+            Err(e) if may_pass(&e) && attempt < TRIES => std::thread::sleep(pause_after(attempt)),
+            result => return result,
+        }
+        attempt += 1;
+    }
+}
+
 fn find_audio(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     let mut entries = std::fs::read_dir(dir)?.map(|e| Ok(e?.path())).collect::<Result<Vec<_>>>()?;
     entries.sort();
@@ -137,7 +152,7 @@ fn make(song: &Source, downloads: &Downloads, args: &Args) -> Result<String> {
         Source::File(file) => (file.clone(), Tags::read(file)),
         Source::Link(track) => {
             let folder = downloads.folder.lock().unwrap();
-            downloads.downloader.fetch(&track.url, folder.path())?
+            patiently(|| downloads.downloader.fetch(&track.url, folder.path()))?
         }
     };
     for (slot, given) in

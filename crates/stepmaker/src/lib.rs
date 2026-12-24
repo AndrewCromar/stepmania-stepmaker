@@ -23,7 +23,7 @@ mod tempo;
 
 pub use audio::{Audio, EXTENSIONS, Tags, is_audio};
 pub use charts::{Chart, Difficulty, Note, Row};
-pub use link::{Downloader, Track, is_link};
+pub use link::{Downloader, TRIES, Track, is_link, may_pass, pause_after};
 pub use tempo::{Grid, Tempo};
 
 use anyhow::{Context, Result, ensure};

@@ -2,9 +2,13 @@
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
-use stepmaker::{Difficulty, Downloader, Settings, Tags, Tempo, Track, folder_name, is_audio, make_song};
+use std::time::{Duration, Instant};
+use stepmaker::{
+    Difficulty, Downloader, Settings, TRIES, Tags, Tempo, Track, folder_name, is_audio, make_song, may_pass,
+    pause_after,
+};
 use tempfile::TempDir;
 
 pub struct Entry {
@@ -35,6 +39,8 @@ pub enum State {
     Waiting,
     /// Looking up a link, or downloading its song.
     Fetching,
+    /// The download failed and gets another go soon: which try that will be.
+    Retrying(u32),
     Working,
     Done,
     /// The mix already has this song and we didn't make it, so it was left alone.
@@ -53,7 +59,7 @@ pub struct Made {
 
 impl Entry {
     pub fn busy(&self) -> bool {
-        matches!(self.state, State::Waiting | State::Fetching | State::Working)
+        matches!(self.state, State::Waiting | State::Fetching | State::Retrying(_) | State::Working)
     }
 
     /// Is there no audio yet, because it comes from a link?
@@ -71,7 +77,7 @@ impl Entry {
         match self.state {
             State::Ready => true,
             State::Done | State::AlreadyThere | State::Failed(_) => self.edited(pack),
-            State::Waiting | State::Fetching | State::Working => false,
+            _ => false,
         }
     }
 }
@@ -105,12 +111,74 @@ struct Errand {
     downloader: Downloader,
     url: String,
     alive: Weak<()>,
+    /// Which try this is, counted from 1.
+    attempt: u32,
+}
+
+/// Work through downloads one at a time, to go easy on the site. One that fails
+/// for the moment waits its turn again while the others go ahead.
+fn download_all(inbox: &Receiver<Errand>, folder: Option<&Path>, tell: impl Fn(Event)) {
+    let mut line: Vec<(Instant, Errand)> = vec![];
+    loop {
+        line.extend(inbox.try_iter().map(|e| (Instant::now(), e)));
+        line.retain(|(_, e)| e.alive.strong_count() > 0);
+        let first = line.iter().enumerate().min_by_key(|(_, (when, _))| *when).map(|(i, (when, _))| (i, *when));
+        let mut errand = match first {
+            Some((i, when)) if when <= Instant::now() => line.remove(i).1,
+            _ => {
+                let more = match first {
+                    Some((_, when)) => inbox.recv_timeout(when.saturating_duration_since(Instant::now())),
+                    None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match more {
+                    Ok(errand) => line.push((Instant::now(), errand)),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                continue;
+            }
+        };
+        tell(Event::Fetching(errand.id));
+        let result = match folder {
+            Some(folder) => errand.downloader.fetch(&errand.url, folder),
+            None => Err(anyhow::anyhow!("couldn't make a download folder")),
+        };
+        match result {
+            Err(e) if may_pass(&e) && errand.attempt < TRIES => {
+                if errand.attempt == 3 {
+                    // Being turned away this often can mean yt-dlp is out of date.
+                    errand.downloader.refresh();
+                }
+                let again = Instant::now() + pause(errand.attempt);
+                errand.attempt += 1;
+                tell(Event::Retrying(errand.id, errand.attempt));
+                line.push((again, errand));
+            }
+            result => {
+                let result = result.map(|(path, tags)| (path, Box::new(tags)));
+                tell(Event::Fetched(errand.id, result.map_err(|e| explain(&e))));
+            }
+        }
+    }
+}
+
+fn pause(attempt: u32) -> Duration {
+    if cfg!(test) { Duration::from_millis(20) } else { pause_after(attempt) }
+}
+
+fn explain(error: &anyhow::Error) -> String {
+    if may_pass(error) {
+        format!("{error:#} (tried {TRIES} times; updating yt-dlp may help)")
+    } else {
+        format!("{error:#}")
+    }
 }
 
 enum Event {
     Installed(Result<Downloader, String>),
     Listed(usize, Result<Vec<Track>, String>),
     Fetching(usize),
+    Retrying(usize, u32),
     Fetched(usize, Result<(PathBuf, Box<Tags>), String>),
     Found(PathBuf, Box<Tags>),
     Started(usize),
@@ -158,25 +226,15 @@ impl Queue {
                 }
             });
         }
-        // One download at a time, to go easy on the site.
         let (errands, inbox) = channel::<Errand>();
         let (news, nudge) = (report.clone(), wake.clone());
         let downloads = tempfile::Builder::new().prefix("stepmaker-").tempdir().ok();
         let folder = downloads.as_ref().map(|d| d.path().to_path_buf());
         std::thread::spawn(move || {
-            for errand in inbox {
-                if errand.alive.strong_count() == 0 {
-                    continue;
-                }
-                let _ = news.send(Event::Fetching(errand.id));
+            download_all(&inbox, folder.as_deref(), |event| {
+                let _ = news.send(event);
                 nudge();
-                let result = match &folder {
-                    Some(folder) => errand.downloader.fetch(&errand.url, folder).map_err(|e| format!("{e:#}")),
-                    None => Err("couldn't make a download folder".into()),
-                };
-                let _ = news.send(Event::Fetched(errand.id, result.map(|(path, tags)| (path, Box::new(tags)))));
-                nudge();
-            }
+            });
         });
         Queue {
             entries: vec![],
@@ -229,14 +287,31 @@ impl Queue {
                 downloader: self.downloader.clone(),
                 url,
                 alive: Arc::downgrade(&link.alive),
+                attempt: 1,
             });
             return;
         }
         entry.state = State::Fetching;
+        let alive = Arc::downgrade(&link.alive);
         let (downloader, report, wake) = (self.downloader.clone(), self.report.clone(), self.wake.clone());
         std::thread::spawn(move || {
-            let _ = report.send(Event::Listed(id, downloader.list(&url).map_err(|e| format!("{e:#}"))));
-            wake();
+            for attempt in 1.. {
+                let result = downloader.list(&url);
+                let again = attempt < TRIES && result.as_ref().is_err_and(may_pass);
+                let event = match result {
+                    Err(_) if again => Event::Retrying(id, attempt + 1),
+                    result => Event::Listed(id, result.map_err(|e| explain(&e))),
+                };
+                let _ = report.send(event);
+                wake();
+                if !again {
+                    return;
+                }
+                std::thread::sleep(pause(attempt));
+                if alive.strong_count() == 0 {
+                    return;
+                }
+            }
         });
     }
 
@@ -304,6 +379,7 @@ impl Queue {
                 Event::Installed(Ok(downloader)) => (self.downloader, self.install) = (downloader, Install::Idle),
                 Event::Installed(Err(why)) => self.install = Install::Failed(why),
                 Event::Listed(id, Ok(tracks)) => self.expand(id, tracks),
+                Event::Retrying(id, attempt) => self.with(id, |e| e.state = State::Retrying(attempt)),
                 Event::Fetching(id) => self.with(id, |e| e.state = State::Fetching),
                 Event::Fetched(id, Ok((source, tags))) => self.with(id, |e| {
                     (e.source, e.tags, e.state) = (source, *tags, State::Ready);
@@ -409,7 +485,6 @@ fn find_songs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
     use stepmaker::{Audio, Speed};
 
     fn scratch(name: &str) -> PathBuf {
@@ -462,6 +537,13 @@ esac
 echo "$last" >> "$here/fetched"
 if [ "$last" = https://example.com/2 ] && [ ! -e "$here/fixed" ]; then
   echo "ERROR: Video unavailable" >&2; exit 1
+fi
+if [ -e "$here/refusals" ]; then
+  left=$(cat "$here/refusals")
+  if [ "$left" -gt 0 ]; then
+    echo $((left - 1)) > "$here/refusals"
+    echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2; exit 1
+  fi
 fi
 while [ "$1" != --output ]; do shift; done
 cp "$here/music.ogg" "$(dirname "$2")/audio.ogg"
@@ -516,6 +598,39 @@ echo "{\"title\": \"Band - Song ${last##*/} (Official Video)\"}"
         std::thread::sleep(Duration::from_millis(300));
         stopped.update();
         assert!(stopped.entries.is_empty(), "a stopped link came back");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_trying_when_refused() {
+        let dir = scratch("refused");
+        std::fs::write(dir.join("fixed"), "").unwrap();
+        let tries = || std::fs::read_to_string(dir.join("fetched")).unwrap().lines().count();
+
+        // Turned away often, spread over three songs: all arrive in the end.
+        std::fs::write(dir.join("refusals"), "15").unwrap();
+        let mut queue = Queue::with_downloader(fake_downloader(&dir), || {});
+        queue.add_link("https://example.com/playlist");
+        wait(&mut queue, |q| q.entries.len() == 3 && idle(q));
+        assert!(queue.entries.iter().all(|e| e.state == State::Ready), "a song was given up on");
+        assert_eq!(tries(), 18);
+        let first: Vec<String> =
+            std::fs::read_to_string(dir.join("fetched")).unwrap().lines().take(3).map(String::from).collect();
+        assert_eq!(
+            first.len(),
+            first.iter().collect::<std::collections::HashSet<_>>().len(),
+            "one song held up the rest"
+        );
+
+        // Never let in: it stops, and says why.
+        std::fs::write(dir.join("refusals"), "9999").unwrap();
+        std::fs::remove_file(dir.join("fetched")).unwrap();
+        let mut queue = Queue::with_downloader(fake_downloader(&dir), || {});
+        queue.add_link("https://example.com/playlist");
+        wait(&mut queue, |q| q.entries.len() == 3 && idle(q));
+        assert!(queue.entries.iter().all(|e| matches!(&e.state, State::Failed(why) if why.contains("403"))));
+        assert_eq!(tries(), 3 * TRIES as usize);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -4,7 +4,7 @@ use crate::queue::{Entry, Install, Queue, State};
 use eframe::egui::{self, Align, Button, Color32, Layout, RichText, TextEdit, TextureHandle, vec2};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
-use stepmaker::{EXTENSIONS, Settings, Speed, Tempo, is_link};
+use stepmaker::{EXTENSIONS, Settings, Speed, TRIES, Tempo, is_link};
 
 const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
 const AMBER: Color32 = Color32::from_rgb(235, 180, 80);
@@ -300,18 +300,19 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
                 for entry in &self.queue.entries {
                     let (color, status) = match &entry.state {
-                        State::Ready | State::Waiting => (ui.visuals().weak_text_color(), "waiting"),
-                        State::Fetching => (AMBER, "getting…"),
-                        State::Working => (AMBER, "making…"),
-                        State::Done => (GREEN, "done"),
-                        State::AlreadyThere => (AMBER, "already there, skipped"),
-                        State::Failed(_) => (RED, "failed"),
+                        State::Ready | State::Waiting => (ui.visuals().weak_text_color(), "waiting".to_string()),
+                        State::Fetching => (AMBER, "getting…".into()),
+                        State::Retrying(attempt) => (AMBER, format!("trying again ({attempt} of {TRIES})")),
+                        State::Working => (AMBER, "making…".into()),
+                        State::Done => (GREEN, "done".into()),
+                        State::AlreadyThere => (AMBER, "already there, skipped".into()),
+                        State::Failed(_) => (RED, "failed".into()),
                     };
                     let below = match &entry.state {
                         State::Failed(why) => why,
                         _ => &entry.tags.artist,
                     };
-                    if song_row(ui, false, &entry.tags.title, below, status, color).double_clicked()
+                    if song_row(ui, false, &entry.tags.title, below, &status, color).double_clicked()
                         && let Some(made) = &entry.made
                     {
                         open(&made.folder);
@@ -431,6 +432,7 @@ impl App {
                     State::Ready => (ui.visuals().weak_text_color(), "ready".to_string()),
                     State::Waiting => (ui.visuals().weak_text_color(), "waiting".into()),
                     State::Fetching => (AMBER, "getting…".into()),
+                    State::Retrying(attempt) => (AMBER, format!("trying again ({attempt} of {TRIES})")),
                     State::Working => (AMBER, "making…".into()),
                     State::Done | State::AlreadyThere if edited => (AMBER, "changed, make again".into()),
                     State::Done => (GREEN, entry.made.as_ref().map_or("done".into(), |m| format!("{:.1} BPM", m.bpm))),

@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 /// One song a link leads to.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +15,53 @@ pub struct Track {
     pub url: String,
     pub title: String,
     pub artist: String,
+}
+
+/// Why yt-dlp couldn't get something.
+#[derive(Debug)]
+struct Refusal(String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// How often a download is tried in all.
+pub const TRIES: u32 = 10;
+
+/// How long to wait after a try (counted from 1) that failed.
+pub fn pause_after(attempt: u32) -> Duration {
+    Duration::from_secs([2, 3, 5, 8, 12, 18, 25].get(attempt as usize - 1).copied().unwrap_or(30))
+}
+
+/// Could the same download work a little later? True when the site was busy or
+/// said no for the moment, false when the song is private, gone or blocked.
+pub fn may_pass(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refusal>().is_some_and(|r| is_temporary(&r.0))
+}
+
+fn is_temporary(why: &str) -> bool {
+    let why = why.to_lowercase();
+    if let Some((_, code)) = why.split_once("http error ") {
+        let code: String = code.chars().take_while(char::is_ascii_digit).collect();
+        return matches!(code.as_str(), "403" | "408" | "425" | "429") || (code.len() == 3 && code.starts_with('5'));
+    }
+    let signs = [
+        "timed out",
+        "timeout",
+        "connection",
+        "name resolution",
+        "network is unreachable",
+        "incompleteread",
+        "bytes read",
+        "file is empty",
+        "ssl",
+        "eof occurred",
+    ];
+    signs.iter().any(|s| why.contains(s))
 }
 
 const RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
@@ -76,11 +124,20 @@ impl Downloader {
         Ok(Downloader { program })
     }
 
+    /// Get the newest yt-dlp, if we're the ones who installed it.
+    pub fn refresh(&self) {
+        self.replace_if_older(24 * 60 * 60);
+    }
+
     /// Sites change often, so a copy we installed is replaced every two weeks.
     fn keep_fresh(&self) {
+        self.replace_if_older(14 * 24 * 60 * 60);
+    }
+
+    fn replace_if_older(&self, seconds: u64) {
         let ours = own_folder().is_some_and(|f| self.program.parent() == Some(&f));
         let age = std::fs::metadata(&self.program).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        if ours && age.is_some_and(|a| a.as_secs() > 14 * 24 * 60 * 60) {
+        if ours && age.is_some_and(|a| a.as_secs() > seconds) {
             // The old copy may well still work.
             let _ = Downloader::install();
         }
@@ -106,7 +163,7 @@ impl Downloader {
             })
             .collect();
         if tracks.is_empty() {
-            bail!(problem(&out).unwrap_or_else(|| "there are no songs at this link".into()));
+            bail!(Refusal(problem(&out).unwrap_or_else(|| "there are no songs at this link".into())));
         }
         Ok(tracks)
     }
@@ -134,7 +191,7 @@ impl Downloader {
         let audio = files.iter().find(|p| !is_picture(p));
         let (Some(audio), true) = (audio, out.status.success()) else {
             let skipped = "nothing to download (live streams and anything over an hour are skipped)";
-            bail!(problem(&out).unwrap_or_else(|| skipped.into()));
+            bail!(Refusal(problem(&out).unwrap_or_else(|| skipped.into())));
         };
         let mut tags = json_lines(&out).next().map(|info| tags_from(&info)).unwrap_or_default();
         if tags.title.is_empty() {
@@ -324,6 +381,28 @@ mod tests {
         let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  yt-dlp\n";
         assert!(matches_sum(b"abc", sums, "yt-dlp"));
         assert!(!matches_sum(b"abd", sums, "yt-dlp") && !matches_sum(b"abc", sums, "yt-dlp.exe"));
+    }
+
+    #[test]
+    fn knows_which_errors_may_pass() {
+        for why in [
+            "unable to download video data: HTTP Error 403: Forbidden",
+            "[youtube] abc: Unable to download webpage: HTTP Error 503: Service Unavailable",
+            "[youtube] abc: Unable to download API page: The read operation timed out",
+            "Unable to download webpage: <urlopen error [Errno -3] Temporary failure in name resolution>",
+        ] {
+            assert!(is_temporary(why), "{why}");
+        }
+        for why in [
+            "[youtube] abc: Private video. Sign in if you've been granted access to this video",
+            "[youtube] abc: Video unavailable. This video has been removed by the uploader",
+            "unable to download video data: HTTP Error 404: Not Found",
+            "Unsupported URL: https://example.com",
+        ] {
+            assert!(!is_temporary(why), "{why}");
+        }
+        let waits: Duration = (1..TRIES).map(pause_after).sum();
+        assert!(waits < Duration::from_secs(180), "one song would be retried for {waits:?}");
     }
 
     #[test]

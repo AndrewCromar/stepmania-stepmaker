@@ -45,7 +45,8 @@ then made like any other.
   If you installed it yourself, update it when links stop working.
 - Cover art from links also needs ffmpeg.
 - A playlist link adds every song in it. A link to one song in a playlist adds only that song.
-- To retry songs that failed, paste the same link again.
+- Sites sometimes refuse a download for no clear reason, so each song gets up to 10 tries.
+  To retry songs that still failed, paste the same link again.
 - Live streams and anything over an hour are skipped.
 - Downloads are deleted when you close the app. The finished song keeps its own copy of the music.
 - Only use links to music you have permission to download.
