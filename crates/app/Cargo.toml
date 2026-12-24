@@ -23,5 +23,8 @@ tempfile = "3"
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"] }

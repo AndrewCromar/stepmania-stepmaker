@@ -1,9 +1,9 @@
 //! Getting songs from links, with yt-dlp doing the downloading.
 
+use crate::existing::fingerprint;
 use crate::{Tags, art, folder_name};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -241,7 +241,7 @@ pub(crate) fn own_folder() -> Option<PathBuf> {
 }
 
 /// Get a file with curl, which comes with Windows, Mac and nearly every Linux.
-fn download(url: &str) -> Result<Vec<u8>> {
+pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
     let mut command = Command::new("curl");
     command.args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--connect-timeout", "20"]);
     command.arg(url).stdin(Stdio::null());
@@ -253,7 +253,7 @@ fn download(url: &str) -> Result<Vec<u8>> {
 
 /// Check a file against a list of `<sha256>  <name>` lines.
 fn matches_sum(bytes: &[u8], sums: &str, file: &str) -> bool {
-    let sum: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let sum = fingerprint(bytes);
     sums.lines().any(|line| line.split_whitespace().eq([sum.as_str(), file]))
 }
 
@@ -264,7 +264,7 @@ pub fn is_link(text: &str) -> bool {
 }
 
 /// Keep a black console window from flashing up behind the app.
-fn hide_console(_command: &mut Command) {
+pub(crate) fn hide_console(_command: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

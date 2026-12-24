@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod news;
 mod queue;
 
 fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png")).unwrap_or_default();
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Stepmaker")
+        .with_icon(icon)
         .with_app_id("stepmania-stepmaker")
         .with_inner_size([860.0, 600.0])
         .with_min_inner_size([720.0, 480.0]);

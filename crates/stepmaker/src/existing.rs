@@ -183,7 +183,7 @@ fn marker(folder: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(folder.join(MARKER)).ok()?).ok()
 }
 
-fn fingerprint(bytes: &[u8]) -> String {
+pub(crate) fn fingerprint(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 

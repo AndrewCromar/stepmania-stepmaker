@@ -26,6 +26,8 @@ mod tempo;
 
 pub use audio::{Audio, EXTENSIONS, Tags, is_audio};
 pub use charts::{Chart, Difficulty, Note, Row};
+pub mod update;
+
 pub use cut::{Cut, LONG};
 pub use existing::{Existing, back_up, backup_folder, existing_song, reopen, songs_in};
 pub use link::{Downloader, TRIES, Track, is_link, may_pass, pause_after};

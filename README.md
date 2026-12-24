@@ -14,14 +14,23 @@ Beginner to Challenge.
 
 ## Get it
 
-Download the newest version from [Releases](https://github.com/AndrewCromar/stepmania-stepmaker/releases),
-unpack it and open:
+Download the newest version from [Releases](https://github.com/AndrewCromar/stepmania-stepmaker/releases):
 
-| System | Open |
-|---|---|
-| Windows | `stepmania-stepmaker.exe` |
-| Linux | `stepmania-stepmaker` |
-| Mac | `Stepmaker.app` |
+| System | File | To install |
+|---|---|---|
+| Windows | `windows-setup.exe` | Open it |
+| Mac | `mac.dmg` | Open it and drag Stepmaker to Applications |
+| Linux | `linux.tar.gz` | Unpack it and run `./install.sh` |
+
+Stepmaker is then in your start menu or Applications, and offers new versions when
+they come out. It asks GitHub for them each time it opens. None of this needs an
+administrator password on Windows or Linux.
+
+To use it without installing, get `windows.zip` or `linux.tar.gz`, unpack it and open
+`stepmania-stepmaker`.
+
+To remove it, use **Installed apps** in Windows, drag it to the Trash on a Mac, or run
+`~/.local/lib/stepmania-stepmaker/install.sh --uninstall` on Linux. Your songs stay.
 
 The programs aren't signed. If Windows warns you, choose **More info**, then
 **Run anyway**. On a Mac, try to open it once, then allow it under

@@ -1,5 +1,6 @@
 //! The window.
 
+use crate::news::News;
 use crate::queue::{Entry, Install, Queue, State, backups};
 use eframe::egui::{self, Align, Button, Color32, Layout, RichText, TextEdit, TextureHandle, vec2};
 use std::path::{Path, PathBuf};
@@ -65,6 +66,7 @@ pub struct App {
     full_length: bool,
     /// The question about updating a mix, while it's open.
     update: Option<Update>,
+    news: News,
 }
 
 impl App {
@@ -96,6 +98,7 @@ impl App {
             cover: None,
             full_length: load("full length").is_some_and(|v| v == "yes"),
             update: None,
+            news: News::check(&cc.egui_ctx),
         }
     }
 
@@ -772,6 +775,8 @@ fn song_buttons(ui: &mut egui::Ui, entry: &Entry, has_pack: bool) -> Option<Acti
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.take_news(&ui.ctx().clone());
+        let busy = self.queue.downloading() || self.queue.entries.iter().any(Entry::busy);
+        self.news.show(ui, busy, stepmaker::update::installed());
         if self.advanced {
             self.everything(ui);
             self.update_dialog(&ui.ctx().clone());
@@ -1001,6 +1006,29 @@ mod tests {
         harness.run_steps(3);
         shot(&mut harness, "found-advanced");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn offers_updates() {
+        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| App::new(cc, vec![]));
+        let newer = stepmaker::update::Newer {
+            version: "2.1.0".parse().unwrap(),
+            page: "https://example.com".into(),
+            url: "https://example.invalid/setup".into(),
+            sha256: "00".into(),
+        };
+        harness.state_mut().news = News::Offer(newer.clone());
+        harness.run_steps(3);
+        shot(&mut harness, "news");
+        harness.get_by_label("Version 2.1.0 is out");
+        // This test isn't an installed copy, so it can only point to the page.
+        assert!(harness.query_by_label("Update").is_none());
+        harness.state_mut().news = News::Failed(newer, "no internet".into());
+        harness.run_steps(3);
+        harness.get_by_label("Couldn't update: no internet");
+        harness.get_by_label("Later").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Later").is_none());
     }
 
     #[cfg(unix)]
