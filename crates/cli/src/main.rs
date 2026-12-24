@@ -3,7 +3,7 @@ use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use stepmaker::{Audio, Settings, Tags, Tempo, folder_name, is_audio, make_song};
+use stepmaker::{Audio, Settings, Speed, Tags, Tempo, folder_name, is_audio, make_song};
 
 /// Turn audio files into StepMania / Project OutFox songs.
 #[derive(Parser)]
@@ -18,6 +18,12 @@ struct Args {
     /// Set the tempo if the guess is wrong (often half or double)
     #[arg(long)]
     bpm: Option<f64>,
+    /// Double the detected tempo, if arrows crawl
+    #[arg(long, conflicts_with = "half")]
+    double: bool,
+    /// Halve the detected tempo, if arrows fly
+    #[arg(long)]
+    half: bool,
     /// Seconds at which the first measure starts
     #[arg(long, allow_negative_numbers = true)]
     first_beat: Option<f64>,
@@ -123,7 +129,19 @@ fn make(file: &Path, args: &Args) -> Result<String> {
         find_audio(dir, &mut tracks).ok()?;
         tracks.into_iter().find(|t| t.file_stem() == Some(stem))
     });
-    let settings = Settings { bpm: args.bpm, first_beat: args.first_beat, nudge_ms: args.nudge, vocals };
+    let speed = match (args.half, args.double) {
+        (true, _) => Speed::Half,
+        (_, true) => Speed::Double,
+        _ => Speed::AsDetected,
+    };
+    let settings = Settings {
+        bpm: args.bpm,
+        first_beat: args.first_beat,
+        speed,
+        nudge_ms: args.nudge,
+        vocals,
+        ..Default::default()
+    };
     let made = make_song(file, &args.out, &tags, &settings)?;
     let levels: Vec<String> = made.charts.iter().map(|c| format!("{} {}", c.difficulty.name(), c.level)).collect();
     let mut report = format!("ok    {}: {:.2} BPM, {}", tags.title, made.song.grid.bpm, levels.join(", "));

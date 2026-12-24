@@ -34,10 +34,23 @@ pub struct Settings {
     pub bpm: Option<f64>,
     /// When the first measure starts, in seconds.
     pub first_beat: Option<f64>,
+    /// Correct a tempo that was read at the wrong speed.
+    pub speed: Speed,
+    /// Start every measure this many beats later (or earlier, if negative).
+    pub shift_beats: i32,
     /// Move every arrow later (or earlier, if negative) by this many ms.
     pub nudge_ms: f64,
     /// An isolated vocal track for the steps to follow.
     pub vocals: Option<PathBuf>,
+}
+
+/// The usual way tempo detection goes wrong is by a factor of two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Speed {
+    Half,
+    #[default]
+    AsDetected,
+    Double,
 }
 
 /// A song that has been listened to and is ready for charting.
@@ -61,7 +74,8 @@ impl Song {
             || tempo::Onsets::new(&mono),
             || lead::Lead::new(vocals.as_ref().unwrap_or(&audio), vocals.is_some()),
         );
-        let (mut grid, tempo) = tempo::find_grid(&mono, &on, duration, settings.bpm, settings.first_beat);
+        let (mut grid, tempo) = tempo::find_grid(&mono, &on, duration, settings);
+        grid.shift(settings.shift_beats as f64);
         grid.start += settings.nudge_ms / 1000.0;
         ensure!(grid.beats_until(duration) >= 16, "there's too little music after the first beat");
         let outline = charts::Outline::new(&mono, &on, &lead, &grid, duration);

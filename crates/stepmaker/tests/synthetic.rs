@@ -183,3 +183,21 @@ fn makes_a_complete_song_folder() {
     assert!((copy.seconds() - 31.0).abs() < 0.01);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn half_and_double_speed_keep_the_beat() {
+    let synth = Synth { bpm: 120.0, start: 0.8, seconds: 150.0, drift: 0.12, ..Default::default() };
+    let audio = synth.audio();
+    let normal = Song::analyse(&audio, &Settings::default()).unwrap();
+    for (speed, factor) in [(Speed::Half, 0.5), (Speed::Double, 2.0)] {
+        let song = Song::analyse(&audio, &Settings { speed, ..Default::default() }).unwrap();
+        assert!((song.grid.bpm / normal.grid.bpm - factor).abs() < 1e-9);
+        for b in 8..100 {
+            let t = song.grid.time(b as f64 * factor.max(1.0));
+            let error = (0..400).map(|k| (normal.grid.time(k as f64) - t).abs()).fold(f64::MAX, f64::min);
+            assert!(error < 1e-6, "{speed:?} beat {b} left the original grid by {error} s");
+        }
+    }
+    let shifted = Song::analyse(&audio, &Settings { shift_beats: 1, ..Default::default() }).unwrap();
+    assert!((shifted.grid.time(0.0) - normal.grid.time(1.0)).abs() < 1e-9);
+}

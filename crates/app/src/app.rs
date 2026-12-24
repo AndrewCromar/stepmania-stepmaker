@@ -1,0 +1,560 @@
+//! The window.
+
+use crate::queue::{Entry, Queue, State};
+use eframe::egui::{self, Align, Button, Color32, Layout, RichText, TextEdit, TextureHandle, vec2};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
+use stepmaker::{EXTENSIONS, Settings, Speed, Tempo};
+
+const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
+const AMBER: Color32 = Color32::from_rgb(235, 180, 80);
+const RED: Color32 = Color32::from_rgb(240, 110, 110);
+
+/// What a file dialog came back with.
+enum Picked {
+    Songs(Vec<PathBuf>),
+    SongsFolder(PathBuf),
+}
+
+enum Action {
+    Make(usize),
+    Replace(usize),
+    Remove(usize),
+}
+
+pub struct App {
+    queue: Queue,
+    /// The game's Songs folder.
+    songs_folder: PathBuf,
+    /// Pack folder inside it, which is the group name in the game.
+    mix: String,
+    /// Mixes already in the Songs folder.
+    mixes: Vec<String>,
+    selected: Option<usize>,
+    picked: Option<Receiver<Picked>>,
+    cover: Option<(usize, Option<TextureHandle>)>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, songs: Vec<PathBuf>) -> App {
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = vec2(8.0, 8.0);
+            style.spacing.button_padding = vec2(10.0, 5.0);
+            for font in style.text_styles.values_mut() {
+                font.size *= 1.1;
+            }
+        });
+        let load = |key| cc.storage.and_then(|s| s.get_string(key)).filter(|v| !v.is_empty());
+        let songs_folder = load("songs folder").map_or_else(default_songs_folder, PathBuf::from);
+        let mix = load("mix").unwrap_or_else(|| "My Songs".into());
+        let ctx = cc.egui_ctx.clone();
+        let queue = Queue::new(move || ctx.request_repaint());
+        queue.add(songs);
+        App { queue, mixes: list_mixes(&songs_folder), songs_folder, mix, selected: None, picked: None, cover: None }
+    }
+
+    /// Where songs go, if the mix has a usable name.
+    fn pack(&self) -> Option<PathBuf> {
+        let name = self.mix.trim();
+        let usable = !name.is_empty()
+            && !name.starts_with('.')
+            && !name.ends_with('.')
+            && !name.contains(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c));
+        usable.then(|| self.songs_folder.join(name))
+    }
+
+    /// Dialogs run on their own thread so the window keeps responding.
+    fn pick(&mut self, ctx: &egui::Context, dialog: impl FnOnce() -> Option<Picked> + Send + 'static) {
+        let (send, receive) = channel();
+        self.picked = Some(receive);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(picked) = dialog() {
+                let _ = send.send(picked);
+            }
+            drop(send);
+            ctx.request_repaint();
+        });
+    }
+
+    fn pick_files(&mut self, ctx: &egui::Context) {
+        self.pick(ctx, || rfd::FileDialog::new().add_filter("Music", &EXTENSIONS).pick_files().map(Picked::Songs));
+    }
+
+    fn pick_folder(&mut self, ctx: &egui::Context) {
+        self.pick(ctx, || rfd::FileDialog::new().pick_folder().map(|f| Picked::Songs(vec![f])));
+    }
+
+    fn take_news(&mut self, ctx: &egui::Context) {
+        self.queue.update();
+        if self.selected.is_none() {
+            self.selected = self.queue.entries.first().map(|e| e.id);
+        }
+        if let Some(receive) = &self.picked {
+            match receive.try_recv() {
+                Ok(Picked::Songs(paths)) => self.queue.add(paths),
+                Ok(Picked::SongsFolder(folder)) => {
+                    self.mixes = list_mixes(&folder);
+                    self.songs_folder = folder;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => {}
+            }
+            self.picked = None;
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !dropped.is_empty() {
+            self.queue.add(dropped);
+        }
+    }
+
+    fn mix_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let label = ui.label("Mix");
+            ui.add(TextEdit::singleline(&mut self.mix).desired_width(220.0)).labelled_by(label.id);
+            ui.menu_button("Choose…", |ui| {
+                if self.mixes.is_empty() {
+                    ui.weak("No mixes yet. Type a name for a new one.");
+                }
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for name in &self.mixes {
+                        if ui.button(name).clicked() {
+                            self.mix.clone_from(name);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(self.picked.is_none(), Button::new("Songs folder…")).clicked() {
+                    let start = self.songs_folder.clone();
+                    self.pick(ui.ctx(), move || {
+                        let dialog = rfd::FileDialog::new().set_title("Choose the game's Songs folder");
+                        dialog.set_directory(start).pick_folder().map(Picked::SongsFolder)
+                    });
+                }
+                ui.add(egui::Label::new(RichText::new(self.songs_folder.display().to_string()).weak()).truncate());
+            });
+        });
+        if self.pack().is_none() {
+            ui.colored_label(RED, "Give the mix a name without any of these: \\ / : * ? \" < > |");
+        }
+    }
+
+    fn bottom_bar(&mut self, ui: &mut egui::Ui) {
+        let pack = self.pack();
+        let to_make = pack.as_ref().map_or(0, |p| self.queue.entries.iter().filter(|e| e.wants_making(p)).count());
+        let busy = self.queue.entries.iter().filter(|e| e.busy()).count();
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(self.picked.is_none(), |ui| {
+                if ui.button("Add songs…").clicked() {
+                    self.pick_files(ui.ctx());
+                }
+                if ui.button("Add folder…").clicked() {
+                    self.pick_folder(ui.ctx());
+                }
+            });
+            if ui.add_enabled(self.queue.entries.iter().any(|e| !e.busy()), Button::new("Clear list")).clicked() {
+                self.queue.entries.retain(Entry::busy);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let text = match to_make {
+                    0 => "Make songs".to_string(),
+                    1 => "Make 1 song".to_string(),
+                    n => format!("Make {n} songs"),
+                };
+                let mut button = Button::new(RichText::new(text).strong());
+                if to_make > 0 {
+                    button = button.fill(Color32::from_rgb(40, 110, 70));
+                }
+                if ui.add_enabled(to_make > 0, button).clicked()
+                    && let Some(pack) = &pack
+                {
+                    self.queue.make_all(pack);
+                }
+                if busy > 0 {
+                    ui.label(format!("{busy} to go"));
+                    ui.spinner();
+                }
+            });
+        });
+    }
+
+    fn list(&mut self, ui: &mut egui::Ui) {
+        let pack = self.pack();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for entry in &self.queue.entries {
+                let edited = pack.as_ref().is_some_and(|p| entry.edited(p));
+                let (color, status) = match &entry.state {
+                    State::Ready => (ui.visuals().weak_text_color(), "ready".to_string()),
+                    State::Waiting => (ui.visuals().weak_text_color(), "waiting".into()),
+                    State::Working => (AMBER, "making…".into()),
+                    State::Done | State::AlreadyThere if edited => (AMBER, "changed, make again".into()),
+                    State::Done => (GREEN, entry.made.as_ref().map_or("done".into(), |m| format!("{:.1} BPM", m.bpm))),
+                    State::AlreadyThere => (AMBER, "already in this mix".into()),
+                    State::Failed(_) => (RED, "failed".into()),
+                };
+                let name = if entry.tags.title.is_empty() { "(no title)" } else { &entry.tags.title };
+                let by = if entry.tags.artist.is_empty() { "Unknown artist" } else { &entry.tags.artist };
+                if song_row(ui, self.selected == Some(entry.id), name, by, &status, color).clicked() {
+                    self.selected = Some(entry.id);
+                }
+            }
+        });
+    }
+
+    fn details(&mut self, ui: &mut egui::Ui) {
+        let pack = self.pack();
+        let Some(entry) = self.queue.entries.iter_mut().find(|e| Some(e.id) == self.selected) else {
+            return;
+        };
+        let id = entry.id;
+        if self.cover.as_ref().is_none_or(|(shown, _)| *shown != id) {
+            self.cover = Some((id, load_cover(ui.ctx(), entry)));
+        }
+        let mut action = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                if let Some((_, Some(cover))) = &self.cover {
+                    ui.add(egui::Image::new(cover).fit_to_exact_size(vec2(110.0, 110.0)).corner_radius(6));
+                }
+                egui::Grid::new("tags").num_columns(2).show(ui, |ui| {
+                    let tags = &mut entry.tags;
+                    for (name, value) in
+                        [("Title", &mut tags.title), ("Artist", &mut tags.artist), ("Genre", &mut tags.genre)]
+                    {
+                        let label = ui.label(name);
+                        ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY)).labelled_by(label.id);
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            timing(ui, &mut entry.settings);
+            ui.separator();
+            action = result(ui, entry, pack.as_deref());
+        });
+        match (action, pack) {
+            (Some(Action::Make(id)), Some(pack)) => self.queue.make(id, &pack, false),
+            (Some(Action::Replace(id)), Some(pack)) => self.queue.make(id, &pack, true),
+            (Some(Action::Remove(id)), _) => {
+                self.queue.entries.retain(|e| e.id != id);
+                self.selected = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A line in the song list: title, then artist, with the status on the right.
+fn song_row(
+    ui: &mut egui::Ui,
+    selected: bool,
+    title: &str,
+    artist: &str,
+    status: &str,
+    color: Color32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, title));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let visuals = ui.visuals();
+    if selected {
+        ui.painter().rect_filled(rect, 5.0, visuals.selection.bg_fill.gamma_multiply(0.55));
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, 5.0, visuals.widgets.hovered.weak_bg_fill);
+    }
+    let (strong, weak) = (visuals.strong_text_color(), visuals.text_color());
+    let inner = rect.shrink2(vec2(8.0, 5.0));
+    let text = |text: &str, style: egui::TextStyle, color, width: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.into(), style.resolve(ui.style()), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let status = text(status, egui::TextStyle::Small, color, inner.width());
+    let title = text(title, egui::TextStyle::Body, strong, inner.width());
+    let artist = text(artist, egui::TextStyle::Small, weak, inner.width() - status.size().x - 8.0);
+    let painter = ui.painter();
+    painter.galley(inner.left_top(), title, strong);
+    painter.galley(inner.left_bottom() - vec2(0.0, artist.size().y), artist, weak);
+    painter.galley(inner.right_bottom() - status.size(), status, color);
+    response
+}
+
+/// The corrections for when the automatic timing is off.
+fn timing(ui: &mut egui::Ui, settings: &mut Settings) {
+    ui.horizontal(|ui| {
+        ui.strong("Fix the timing");
+        let changed = settings.speed != Speed::AsDetected
+            || settings.shift_beats != 0
+            || settings.nudge_ms != 0.0
+            || settings.bpm.is_some();
+        if changed && ui.small_button("Reset").clicked() {
+            *settings = Settings::default();
+        }
+    });
+    egui::Grid::new("timing").num_columns(2).spacing(vec2(16.0, 10.0)).show(ui, |ui| {
+        ui.label("Speed");
+        ui.horizontal(|ui| {
+            for (value, name) in [(Speed::Half, "Half"), (Speed::AsDetected, "Normal"), (Speed::Double, "Double")] {
+                ui.selectable_value(&mut settings.speed, value, name);
+            }
+            ui.weak("Arrows crawl? Double. Way too fast? Half.");
+        });
+        ui.end_row();
+
+        ui.label("Arrows");
+        ui.horizontal(|ui| {
+            if ui.button("Earlier").clicked() {
+                settings.nudge_ms -= 5.0;
+            }
+            ui.add(egui::DragValue::new(&mut settings.nudge_ms).range(-500.0..=500.0).suffix(" ms"));
+            if ui.button("Later").clicked() {
+                settings.nudge_ms += 5.0;
+            }
+        });
+        ui.end_row();
+
+        ui.label("Measures start");
+        ui.horizontal(|ui| {
+            for (value, name) in [(0, "As found"), (1, "+1 beat"), (2, "+2 beats"), (3, "+3 beats")] {
+                ui.selectable_value(&mut settings.shift_beats, value, name);
+            }
+        });
+        ui.end_row();
+
+        ui.label("Tempo");
+        ui.horizontal(|ui| {
+            let mut fixed = settings.bpm.is_some();
+            if ui.checkbox(&mut fixed, "Set it myself").changed() {
+                settings.bpm = fixed.then_some(120.0);
+            }
+            if let Some(bpm) = &mut settings.bpm {
+                ui.add(egui::DragValue::new(bpm).range(20.0..=999.0).speed(0.1).max_decimals(3).suffix(" BPM"));
+            }
+        });
+        ui.end_row();
+    });
+}
+
+/// How it went, and what can be done next.
+fn result(ui: &mut egui::Ui, entry: &Entry, pack: Option<&Path>) -> Option<Action> {
+    let mut action = None;
+    if let State::Failed(why) = &entry.state {
+        ui.colored_label(RED, format!("Couldn't make this song: {why}"));
+    }
+    if entry.state == State::AlreadyThere {
+        ui.label("This mix already has a song with this name, so it was left alone.");
+        ui.label("Replacing it loses any edits made to its steps.");
+    }
+    if let Some(made) = &entry.made {
+        ui.horizontal(|ui| {
+            ui.strong(format!("{:.2} BPM", made.bpm));
+            match made.tempo {
+                Tempo::Steady => {}
+                Tempo::Drifts => drop(ui.colored_label(AMBER, "The tempo drifts, so check the sync")),
+                Tempo::Changes => drop(ui.colored_label(AMBER, "The tempo changes, so check the sync")),
+            }
+        });
+        egui::Grid::new("charts").num_columns(3).striped(true).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
+            for heading in ["Difficulty", "Level", "Steps"] {
+                ui.weak(heading);
+            }
+            ui.end_row();
+            for (difficulty, level, steps) in &made.charts {
+                ui.label(difficulty.name());
+                ui.label(level.to_string());
+                ui.label(steps.to_string());
+                ui.end_row();
+            }
+        });
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let can = pack.is_some() && !entry.busy();
+        if entry.state == State::AlreadyThere {
+            if ui.add_enabled(can, Button::new("Replace it")).clicked() {
+                action = Some(Action::Replace(entry.id));
+            }
+        } else {
+            let name = if entry.made.is_some() { "Make again" } else { "Make this song" };
+            if ui.add_enabled(can, Button::new(name)).clicked() {
+                action = Some(Action::Make(entry.id));
+            }
+        }
+        if let Some(made) = &entry.made
+            && ui.button("Open folder").clicked()
+        {
+            open(&made.folder);
+        }
+        if ui.add_enabled(!entry.busy(), Button::new("Remove from list")).clicked() {
+            action = Some(Action::Remove(entry.id));
+        }
+    });
+    action
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.take_news(&ui.ctx().clone());
+        egui::Panel::top("mix").show(ui, |ui| {
+            ui.add_space(6.0);
+            self.mix_bar(ui);
+            ui.add_space(4.0);
+        });
+        egui::Panel::bottom("actions").show(ui, |ui| {
+            ui.add_space(6.0);
+            self.bottom_bar(ui);
+            ui.add_space(4.0);
+        });
+        if self.queue.entries.is_empty() {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.add_space(ui.available_height() * 0.4);
+                ui.vertical_centered(|ui| {
+                    ui.heading("Drop songs or folders here");
+                    ui.weak("MP3, OGG, FLAC, WAV and M4A all work");
+                });
+            });
+        } else {
+            egui::Panel::left("songs").default_size(300.0).min_size(200.0).show(ui, |ui| self.list(ui));
+            egui::CentralPanel::default().show(ui, |ui| self.details(ui));
+        }
+        if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            let area = ui.ctx().content_rect();
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+            painter.rect_filled(area, 0.0, Color32::from_black_alpha(190));
+            let font = egui::TextStyle::Heading.resolve(ui.style());
+            painter.text(area.center(), egui::Align2::CENTER_CENTER, "Drop to add", font, Color32::WHITE);
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string("songs folder", self.songs_folder.display().to_string());
+        storage.set_string("mix", self.mix.clone());
+    }
+}
+
+fn load_cover(ctx: &egui::Context, entry: &Entry) -> Option<TextureHandle> {
+    let (bytes, _) = entry.tags.cover.as_ref()?;
+    let small = image::load_from_memory(bytes).ok()?.thumbnail(256, 256).into_rgba8();
+    let size = [small.width() as usize, small.height() as usize];
+    let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &small);
+    Some(ctx.load_texture("cover", pixels, Default::default()))
+}
+
+fn list_mixes(songs: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(songs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names
+}
+
+/// The Songs folder of whichever game is installed.
+fn default_songs_folder() -> PathBuf {
+    let home = std::env::home_dir().unwrap_or_default();
+    let mut places = vec![];
+    if let Some(data) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        places.extend(["Project OutFox", "StepMania 5.1", "StepMania 5"].map(|n| data.join(n)));
+    }
+    places.extend([".project-outfox", ".stepmania-5.1", ".stepmania-5.0", ".itgmania"].map(|n| home.join(n)));
+    let found = places.into_iter().map(|p| p.join("Songs")).find(|p| p.is_dir());
+    found.unwrap_or_else(|| home.join("Stepmaker Songs"))
+}
+
+fn open(folder: &Path) {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    if let Ok(mut child) = std::process::Command::new(program).arg(folder).spawn() {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use std::time::{Duration, Instant};
+    use stepmaker::Audio;
+
+    fn wait(harness: &mut Harness<App>, done: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !done(harness.state()) {
+            assert!(start.elapsed() < Duration::from_secs(30), "timed out");
+            std::thread::sleep(Duration::from_millis(20));
+            harness.step();
+        }
+        harness.run_steps(3);
+    }
+
+    /// Save what the window looks like when STEPMAKER_SHOTS names a folder.
+    fn shot(harness: &mut Harness<App>, name: &str) {
+        if let Some(dir) = std::env::var_os("STEPMAKER_SHOTS") {
+            harness.render().unwrap().save(PathBuf::from(dir).join(name).with_extension("png")).unwrap();
+        }
+    }
+
+    #[test]
+    fn make_a_song_by_clicking() {
+        let dir = std::env::temp_dir().join(format!("stepmaker-window-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Songs/Old Mix")).unwrap();
+        let mut left = vec![0f32; 44_100 * 20];
+        for beat in 0..38 {
+            for i in 0..2000 {
+                left[22_050 * beat + 4410 + i] = (i as f32 * 0.09).sin() * (-(i as f32) / 400.0).exp();
+            }
+        }
+        let file = dir.join("Some Band - A Song.ogg");
+        Audio { rate: 44_100, right: left.clone(), left }.write_ogg(&file).unwrap();
+        std::fs::write(dir.join("Some Band - Not Music.mp3"), "nope").unwrap();
+
+        let mut harness = Harness::builder().with_size(vec2(960.0, 640.0)).build_eframe(|cc| App::new(cc, vec![]));
+        let songs = dir.join("Songs");
+        harness.state_mut().songs_folder = songs.clone();
+        harness.state_mut().mixes = list_mixes(&songs);
+        harness.state_mut().mix = "Test Mix".into();
+        harness.run_steps(3);
+        shot(&mut harness, "empty");
+
+        harness.state_mut().queue.add(vec![file, dir.join("Some Band - Not Music.mp3")]);
+        wait(&mut harness, |app| app.queue.entries.len() == 2);
+        shot(&mut harness, "added");
+        harness.get_by_label("Double").click();
+        harness.run_steps(3);
+        harness.get_by_label("Make 2 songs").click();
+        harness.run_steps(2);
+        wait(&mut harness, |app| app.queue.entries.iter().all(|e| !e.busy()));
+        shot(&mut harness, "made");
+        assert_eq!(harness.state().queue.entries[0].made.as_ref().unwrap().bpm, 240.0);
+        assert!(songs.join("Test Mix/Some Band - A Song/song.sm").exists());
+        harness.get_by_label("240.00 BPM");
+
+        // Changing something offers to make it again.
+        harness.get_by_label("Normal").click();
+        harness.run_steps(3);
+        shot(&mut harness, "changed");
+        harness.get_by_label("Make again").click();
+        harness.run_steps(2);
+        wait(&mut harness, |app| app.queue.entries.iter().all(|e| !e.busy()));
+        assert_eq!(harness.state().queue.entries[0].made.as_ref().unwrap().bpm, 120.0);
+
+        // A name that would escape the Songs folder is refused.
+        harness.state_mut().mix = "../elsewhere".into();
+        assert!(harness.state().pack().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

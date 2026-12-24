@@ -2,6 +2,7 @@
 
 use crate::audio::RATE;
 use crate::dsp::*;
+use crate::{Settings, Speed};
 use rayon::prelude::*;
 use realfft::num_complex::Complex;
 use std::f64::consts::TAU;
@@ -188,6 +189,26 @@ impl Grid {
     pub fn time(&self, beat: f64) -> f64 {
         let bend = self.bends.as_ref().map_or(0.0, |(b, d)| interp(beat, b, d));
         self.start + beat * 60.0 / self.bpm + bend
+    }
+
+    /// Make beat 0 the one that is now beat `by`.
+    pub(crate) fn shift(&mut self, by: f64) {
+        self.start += by * 60.0 / self.bpm;
+        if let Some((beats, _)) = &mut self.bends {
+            beats.iter_mut().for_each(|b| *b -= by);
+        }
+    }
+
+    fn set_speed(&mut self, speed: Speed) {
+        let factor = match speed {
+            Speed::Half => 0.5,
+            Speed::AsDetected => return,
+            Speed::Double => 2.0,
+        };
+        self.bpm *= factor;
+        if let Some((beats, _)) = &mut self.bends {
+            beats.iter_mut().for_each(|b| *b *= factor);
+        }
     }
 
     pub fn is_steady(&self) -> bool {
@@ -440,12 +461,14 @@ pub fn chroma(x: &[f32], when: &[f64]) -> Vec<[f64; 12]> {
         .collect()
 }
 
-/// Work out the beat grid. A known `bpm` or `first_beat` overrides the guess.
-pub fn find_grid(x: &[f32], on: &Onsets, duration: f64, bpm: Option<f64>, first_beat: Option<f64>) -> (Grid, Tempo) {
-    let fixed = bpm.is_some();
-    let bpm = bpm.unwrap_or_else(|| find_bpm(on));
-    if let Some(start) = first_beat {
-        return (Grid::steady(bpm, start), Tempo::Steady);
+/// Work out the beat grid, with any corrections from `settings`.
+pub fn find_grid(x: &[f32], on: &Onsets, duration: f64, settings: &Settings) -> (Grid, Tempo) {
+    let fixed = settings.bpm.is_some();
+    let bpm = settings.bpm.unwrap_or_else(|| find_bpm(on));
+    if let Some(start) = settings.first_beat {
+        let mut grid = Grid::steady(bpm, start);
+        grid.set_speed(settings.speed);
+        return (grid, Tempo::Steady);
     }
     let mix = on.both();
     // Averaged over the whole song this is accurate to a few ms.
@@ -468,6 +491,17 @@ pub fn find_grid(x: &[f32], on: &Onsets, duration: f64, bpm: Option<f64>, first_
             }
         }
     }
+    if settings.speed == Speed::Half {
+        // Keep whichever half of the beats has the stronger bass.
+        let bass = |from: usize| {
+            let times = (from..grid.beats_until(duration)).step_by(2).map(|b| grid.time(b as f64));
+            mean(&times.map(|t| sample(&on.low, t, 0.022)).collect::<Vec<_>>())
+        };
+        if bass(1) > bass(0) {
+            grid.shift(1.0);
+        }
+    }
+    grid.set_speed(settings.speed);
     // Pick which beat of four starts the measure: chords change and the bass
     // hits there. (Overall loudness misleads: snares sit on beats 2 and 4.)
     let n = grid.beats_until(duration).saturating_sub(1);
@@ -480,10 +514,6 @@ pub fn find_grid(x: &[f32], on: &Onsets, duration: f64, bpm: Option<f64>, first_
     let every4 =
         |v: &[f64], i: usize| mean(&v.iter().skip(i).step_by(4).copied().collect::<Vec<_>>()) / (mean(v) + 1e-9);
     let score: Vec<f64> = (0..4).map(|i| every4(&change, i) + every4(&bass, i)).collect();
-    let down = argmax(&score) as f64;
-    grid.start += down * 60.0 / grid.bpm;
-    if let Some((beats, _)) = &mut grid.bends {
-        beats.iter_mut().for_each(|b| *b -= down);
-    }
+    grid.shift(argmax(&score) as f64);
     (grid, tempo)
 }

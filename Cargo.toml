@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/stepmaker", "crates/cli"]
+members = ["crates/stepmaker", "crates/cli", "crates/app"]
 
 [workspace.package]
 version = "2.0.0-alpha.1"
