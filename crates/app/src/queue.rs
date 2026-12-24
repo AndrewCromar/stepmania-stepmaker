@@ -3,12 +3,15 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
-use stepmaker::{Difficulty, Settings, Tags, Tempo, folder_name, is_audio, make_song};
+use std::sync::{Arc, Mutex, Weak};
+use stepmaker::{Difficulty, Downloader, Settings, Tags, Tempo, Track, folder_name, is_audio, make_song};
+use tempfile::TempDir;
 
 pub struct Entry {
     pub id: usize,
+    /// The audio file. Empty while a link is still being downloaded.
     pub source: PathBuf,
+    link: Option<Link>,
     pub tags: Tags,
     pub settings: Settings,
     pub state: State,
@@ -18,10 +21,20 @@ pub struct Entry {
     asked: Option<(Tags, Settings, PathBuf)>,
 }
 
+struct Link {
+    url: String,
+    /// Is this one song, or a link whose songs still have to be looked up?
+    is_song: bool,
+    /// Gone once the entry is removed, which cancels its download.
+    alive: Arc<()>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Ready,
     Waiting,
+    /// Looking up a link, or downloading its song.
+    Fetching,
     Working,
     Done,
     /// The mix already has this song and we didn't make it, so it was left alone.
@@ -40,7 +53,12 @@ pub struct Made {
 
 impl Entry {
     pub fn busy(&self) -> bool {
-        matches!(self.state, State::Waiting | State::Working)
+        matches!(self.state, State::Waiting | State::Fetching | State::Working)
+    }
+
+    /// Is there no audio yet, because it comes from a link?
+    pub fn unfetched(&self) -> bool {
+        self.source.as_os_str().is_empty()
     }
 
     /// Has anything changed since it was last made?
@@ -53,7 +71,7 @@ impl Entry {
         match self.state {
             State::Ready => true,
             State::Done | State::AlreadyThere | State::Failed(_) => self.edited(pack),
-            State::Waiting | State::Working => false,
+            State::Waiting | State::Fetching | State::Working => false,
         }
     }
 }
@@ -73,7 +91,27 @@ struct Job {
     replace: bool,
 }
 
+/// Is yt-dlp being installed?
+#[derive(PartialEq)]
+pub enum Install {
+    Idle,
+    Running,
+    Failed(String),
+}
+
+/// A song to download.
+struct Errand {
+    id: usize,
+    downloader: Downloader,
+    url: String,
+    alive: Weak<()>,
+}
+
 enum Event {
+    Installed(Result<Downloader, String>),
+    Listed(usize, Result<Vec<Track>, String>),
+    Fetching(usize),
+    Fetched(usize, Result<(PathBuf, Box<Tags>), String>),
     Found(PathBuf, Box<Tags>),
     Started(usize),
     Finished(usize, Result<Option<Made>, String>),
@@ -82,15 +120,24 @@ enum Event {
 pub struct Queue {
     pub entries: Vec<Entry>,
     jobs: Sender<Job>,
+    errands: Sender<Errand>,
+    downloader: Downloader,
+    pub install: Install,
     events: Receiver<Event>,
     report: Sender<Event>,
     /// Called from worker threads when there is news.
     wake: Arc<dyn Fn() + Send + Sync>,
     next_id: usize,
+    /// Where downloads are kept so songs can be made again. Deleted with the queue.
+    _downloads: Option<TempDir>,
 }
 
 impl Queue {
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Queue {
+        Queue::with_downloader(Downloader::new(), wake)
+    }
+
+    pub fn with_downloader(downloader: Downloader, wake: impl Fn() + Send + Sync + 'static) -> Queue {
         let (jobs, inbox) = channel::<Job>();
         let (report, events) = channel();
         let (inbox, wake) = (Arc::new(Mutex::new(inbox)), Arc::new(wake) as Arc<dyn Fn() + Send + Sync>);
@@ -111,7 +158,124 @@ impl Queue {
                 }
             });
         }
-        Queue { entries: vec![], jobs, events, report, wake, next_id: 0 }
+        // One download at a time, to go easy on the site.
+        let (errands, inbox) = channel::<Errand>();
+        let (news, nudge) = (report.clone(), wake.clone());
+        let downloads = tempfile::Builder::new().prefix("stepmaker-").tempdir().ok();
+        let folder = downloads.as_ref().map(|d| d.path().to_path_buf());
+        std::thread::spawn(move || {
+            for errand in inbox {
+                if errand.alive.strong_count() == 0 {
+                    continue;
+                }
+                let _ = news.send(Event::Fetching(errand.id));
+                nudge();
+                let result = match &folder {
+                    Some(folder) => errand.downloader.fetch(&errand.url, folder).map_err(|e| format!("{e:#}")),
+                    None => Err("couldn't make a download folder".into()),
+                };
+                let _ = news.send(Event::Fetched(errand.id, result.map(|(path, tags)| (path, Box::new(tags)))));
+                nudge();
+            }
+        });
+        Queue {
+            entries: vec![],
+            jobs,
+            errands,
+            downloader,
+            events,
+            report,
+            wake,
+            next_id: 0,
+            _downloads: downloads,
+            install: Install::Idle,
+        }
+    }
+
+    fn push(&mut self, source: PathBuf, link: Option<Link>, tags: Tags, state: State) -> usize {
+        self.next_id += 1;
+        let (settings, id) = (Settings::default(), self.next_id);
+        self.entries.push(Entry { id, source, link, tags, settings, state, made: None, asked: None });
+        id
+    }
+
+    /// Add the song or playlist behind a link. Adding it again retries what failed.
+    pub fn add_link(&mut self, url: &str) {
+        if !self.make_room(url) {
+            return;
+        }
+        let tags = Tags { title: url.into(), ..Default::default() };
+        let link = Link { url: url.into(), is_song: false, alive: Arc::new(()) };
+        let id = self.push(PathBuf::new(), Some(link), tags, State::Waiting);
+        self.fetch(id);
+    }
+
+    /// Forget an earlier failure to get `url`. False if it's already in the list.
+    fn make_room(&mut self, url: &str) -> bool {
+        let same = |e: &Entry| e.link.as_ref().is_some_and(|l| l.url == url);
+        self.entries.retain(|e| !(same(e) && e.unfetched() && matches!(e.state, State::Failed(_))));
+        !self.entries.iter().any(same)
+    }
+
+    /// Look up or download an entry's link.
+    fn fetch(&mut self, id: usize) {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else { return };
+        let Some(link) = &entry.link else { return };
+        let url = link.url.clone();
+        if link.is_song {
+            entry.state = State::Waiting;
+            let _ = self.errands.send(Errand {
+                id,
+                downloader: self.downloader.clone(),
+                url,
+                alive: Arc::downgrade(&link.alive),
+            });
+            return;
+        }
+        entry.state = State::Fetching;
+        let (downloader, report, wake) = (self.downloader.clone(), self.report.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let _ = report.send(Event::Listed(id, downloader.list(&url).map_err(|e| format!("{e:#}"))));
+            wake();
+        });
+    }
+
+    /// Swap a looked-up link for the songs it leads to.
+    fn expand(&mut self, id: usize, tracks: Vec<Track>) {
+        let Some(at) = self.entries.iter().position(|e| e.id == id) else { return };
+        self.entries.remove(at);
+        for track in tracks {
+            if self.make_room(&track.url) {
+                let tags = Tags { title: track.title, artist: track.artist, ..Default::default() };
+                let link = Link { url: track.url, is_song: true, alive: Arc::new(()) };
+                let id = self.push(PathBuf::new(), Some(link), tags, State::Waiting);
+                self.fetch(id);
+            }
+        }
+    }
+
+    /// Can links be used, or does yt-dlp have to be installed first?
+    pub fn takes_links(&self) -> bool {
+        self.downloader.is_installed()
+    }
+
+    /// Install yt-dlp in the background.
+    pub fn install_downloader(&mut self) {
+        self.install = Install::Running;
+        let (report, wake) = (self.report.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let _ = report.send(Event::Installed(Downloader::install().map_err(|e| format!("{e:#}"))));
+            wake();
+        });
+    }
+
+    pub fn downloading(&self) -> bool {
+        self.entries.iter().any(|e| e.busy() && e.unfetched())
+    }
+
+    /// Give up on everything not downloaded yet.
+    pub fn stop_downloads(&mut self) {
+        self.entries.retain(|e| !(e.busy() && e.unfetched()));
     }
 
     /// Add files, and any songs inside folders, in the background.
@@ -135,17 +299,18 @@ impl Queue {
                     if self.entries.iter().any(|e| e.source == source) {
                         continue;
                     }
-                    self.next_id += 1;
-                    new.push(self.next_id);
-                    self.entries.push(Entry {
-                        id: self.next_id,
-                        source,
-                        tags: *tags,
-                        settings: Settings::default(),
-                        state: State::Ready,
-                        made: None,
-                        asked: None,
-                    });
+                    new.push(self.push(source, None, *tags, State::Ready));
+                }
+                Event::Installed(Ok(downloader)) => (self.downloader, self.install) = (downloader, Install::Idle),
+                Event::Installed(Err(why)) => self.install = Install::Failed(why),
+                Event::Listed(id, Ok(tracks)) => self.expand(id, tracks),
+                Event::Fetching(id) => self.with(id, |e| e.state = State::Fetching),
+                Event::Fetched(id, Ok((source, tags))) => self.with(id, |e| {
+                    (e.source, e.tags, e.state) = (source, *tags, State::Ready);
+                    new.push(id);
+                }),
+                Event::Listed(id, Err(why)) | Event::Fetched(id, Err(why)) => {
+                    self.with(id, |e| e.state = State::Failed(why));
                 }
                 Event::Started(id) => self.with(id, |e| e.state = State::Working),
                 Event::Finished(id, result) => self.with(id, |e| match result {
@@ -165,7 +330,14 @@ impl Queue {
     }
 
     /// Make one song. `replace` allows overwriting a song we didn't make.
+    /// A song whose download failed is downloaded again instead.
     pub fn make(&mut self, id: usize, pack: &Path, replace: bool) {
+        if self.entries.iter().any(|e| e.id == id && e.unfetched()) {
+            if !self.entries.iter().any(|e| e.id == id && e.busy()) {
+                self.fetch(id);
+            }
+            return;
+        }
         let jobs = self.jobs.clone();
         self.with(id, |e| {
             if e.busy() {
@@ -235,7 +407,7 @@ fn find_songs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::time::{Duration, Instant};
     use stepmaker::{Audio, Speed};
@@ -269,6 +441,82 @@ mod tests {
 
     fn idle(queue: &Queue) -> bool {
         queue.entries.iter().all(|e| !e.busy())
+    }
+
+    /// Stands in for yt-dlp: a playlist of a good song, a missing one and another good one.
+    #[cfg(unix)]
+    pub fn fake_downloader(dir: &Path) -> Downloader {
+        use std::os::unix::fs::PermissionsExt;
+        write_song(&dir.join("music.ogg"));
+        let script = r#"#!/bin/sh
+here=$(dirname "$0")
+for last; do :; done
+case "$*" in
+*--flat-playlist*)
+  case $last in
+  *nothing*) echo "ERROR: no such playlist" >&2; exit 1 ;;
+  esac
+  for n in 1 2 3; do echo "{\"webpage_url\": \"https://example.com/$n\", \"title\": \"Band - Song $n\"}"; done
+  exit ;;
+esac
+echo "$last" >> "$here/fetched"
+if [ "$last" = https://example.com/2 ] && [ ! -e "$here/fixed" ]; then
+  echo "ERROR: Video unavailable" >&2; exit 1
+fi
+while [ "$1" != --output ]; do shift; done
+cp "$here/music.ogg" "$(dirname "$2")/audio.ogg"
+echo "{\"title\": \"Band - Song ${last##*/} (Official Video)\"}"
+"#;
+        let program = dir.join("yt-dlp");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Downloader::with_program(program)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gets_songs_from_links() {
+        let dir = scratch("links");
+        let pack = dir.join("Songs/Web");
+        let mut queue = Queue::with_downloader(fake_downloader(&dir), || {});
+        let link = "https://example.com/playlist";
+        queue.add_link(link);
+        queue.add_link(link);
+        assert_eq!(queue.entries.len(), 1, "the same link was added twice");
+        wait(&mut queue, |q| q.entries.len() == 3 && idle(q));
+        let states: Vec<State> = queue.entries.iter().map(|e| e.state.clone()).collect();
+        assert_eq!(states, [State::Ready, State::Failed("Video unavailable".into()), State::Ready]);
+        assert_eq!((queue.entries[2].tags.artist.as_str(), queue.entries[2].tags.title.as_str()), ("Band", "Song 3"));
+
+        queue.make_all(&pack);
+        wait(&mut queue, idle);
+        assert!(pack.join("Band - Song 1/song.sm").exists() && pack.join("Band - Song 3/song.ogg").exists());
+        assert!(!pack.join("Band - Song 2").exists());
+
+        // Adding the playlist again only gets what failed.
+        std::fs::write(dir.join("fixed"), "").unwrap();
+        queue.add_link(link);
+        wait(&mut queue, |q| q.entries.len() == 3 && idle(q));
+        assert!(queue.entries.iter().all(|e| !e.unfetched()));
+        assert_eq!(std::fs::read_to_string(dir.join("fetched")).unwrap().lines().count(), 4);
+
+        queue.add_link("https://example.com/nothing");
+        wait(&mut queue, idle);
+        assert_eq!(queue.entries[3].state, State::Failed("no such playlist".into()));
+
+        // Closing the app deletes the downloads.
+        let download = queue.entries[0].source.clone();
+        assert!(download.exists());
+        drop(queue);
+        assert!(!download.exists());
+
+        let mut stopped = Queue::with_downloader(fake_downloader(&dir), || {});
+        stopped.add_link(link);
+        stopped.stop_downloads();
+        std::thread::sleep(Duration::from_millis(300));
+        stopped.update();
+        assert!(stopped.entries.is_empty(), "a stopped link came back");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # stepmania-stepmaker
 
-Turn your own audio files into playable dance songs for
+Turn audio files, or links to songs and playlists, into playable dance songs for
 [Project OutFox](https://projectoutfox.com/) and StepMania.
 
 Give it a song and it finds the beat, then writes five 4-panel difficulties,
@@ -31,8 +31,24 @@ The programs aren't signed. If Windows warns you, choose **More info**, then
 
 1. Check the output folder at the top. It should be a folder inside the game's
    `Songs` folder, and **its name is the group you'll see in the game**.
+   **Autodetect** looks for the game for you.
 2. Drop in songs, or folders of them. Steps get made right away.
 3. Restart the game.
+
+### From a link
+
+Paste a link to a song or a playlist and press **Get**. Each song is downloaded,
+then made like any other.
+
+- This uses [yt-dlp](https://github.com/yt-dlp/yt-dlp). If you don't have it, press
+  **Download yt-dlp** once and the app gets the official one and keeps it up to date.
+  If you installed it yourself, update it when links stop working.
+- Cover art from links also needs ffmpeg.
+- A playlist link adds every song in it. A link to one song in a playlist adds only that song.
+- To retry songs that failed, paste the same link again.
+- Live streams and anything over an hour are skipped.
+- Downloads are deleted when you close the app. The finished song keeps its own copy of the music.
+- Only use links to music you have permission to download.
 
 MP3, OGG, FLAC, WAV and M4A work as they are. Opus and WMA need
 [ffmpeg](https://ffmpeg.org/download.html) installed.
@@ -60,6 +76,7 @@ The download also has `stepmaker`, which does the same without a window:
 
 ```bash
 stepmaker ~/Music/road-trip -o "Road Trip"
+stepmaker "https://example.com/playlist" -o "Road Trip"
 ```
 
 Run `stepmaker --help` for all the options.

@@ -14,3 +14,4 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 stepmaker = { path = "../stepmaker" }
+tempfile = "3"

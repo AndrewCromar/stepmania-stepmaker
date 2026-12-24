@@ -1,15 +1,16 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use stepmaker::{Audio, Settings, Speed, Tags, Tempo, folder_name, is_audio, make_song};
+use stepmaker::{Audio, Downloader, Settings, Speed, Tags, Tempo, Track, folder_name, is_audio, is_link, make_song};
 
 /// Turn audio files into StepMania / Project OutFox songs.
 #[derive(Parser)]
 #[command(name = "stepmaker", version)]
 struct Args {
-    /// Audio files, or folders of them
+    /// Audio files, folders of them, or links to songs and playlists (needs yt-dlp)
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
     /// Pack folder; its name is the group shown in the game
@@ -58,10 +59,25 @@ fn main() -> ExitCode {
     }
 }
 
+enum Source {
+    File(PathBuf),
+    Link(Track),
+}
+
+/// Downloads one song at a time, to go easy on the site.
+struct Downloads {
+    downloader: Downloader,
+    folder: Mutex<tempfile::TempDir>,
+}
+
 fn run(args: &Args) -> Result<bool> {
+    let downloads = Downloads { downloader: Downloader::new(), folder: Mutex::new(tempfile::tempdir()?) };
     let mut files = vec![];
+    let mut tracks = vec![];
     for input in &args.inputs {
-        if input.is_dir() {
+        if let Some(link) = input.to_str().filter(|i| is_link(i)) {
+            tracks.extend(downloads.downloader.list(link).with_context(|| link.to_string())?);
+        } else if input.is_dir() {
             find_audio(input, &mut files)?;
         } else if input.is_file() {
             files.push(input.clone());
@@ -69,10 +85,11 @@ fn run(args: &Args) -> Result<bool> {
             bail!("{}: no such file or folder", input.display());
         }
     }
-    if files.is_empty() {
+    let songs: Vec<Source> = files.into_iter().map(Source::File).chain(tracks.into_iter().map(Source::Link)).collect();
+    if songs.is_empty() {
         bail!("no audio files found");
     }
-    if files.len() > 1 && (args.bpm.is_some() || args.first_beat.is_some() || args.title.is_some()) {
+    if songs.len() > 1 && (args.bpm.is_some() || args.first_beat.is_some() || args.title.is_some()) {
         bail!("--bpm, --first-beat and --title only make sense for one song at a time");
     }
     // A few songs at a time keeps memory use reasonable.
@@ -82,12 +99,16 @@ fn run(args: &Args) -> Result<bool> {
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    match make(file, args) {
+                while let Some(song) = songs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    match make(song, &downloads, args) {
                         Ok(report) => println!("{report}"),
                         Err(e) => {
                             failed.store(true, Ordering::Relaxed);
-                            println!("FAIL  {}: {e:#}", file.display());
+                            let name = match song {
+                                Source::File(file) => file.display().to_string(),
+                                Source::Link(track) => track.title.clone(),
+                            };
+                            println!("FAIL  {name}: {e:#}");
                         }
                     }
                 }
@@ -111,8 +132,14 @@ fn find_audio(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 /// Make one song and describe the result.
-fn make(file: &Path, args: &Args) -> Result<String> {
-    let mut tags = Tags::read(file);
+fn make(song: &Source, downloads: &Downloads, args: &Args) -> Result<String> {
+    let (file, mut tags) = match song {
+        Source::File(file) => (file.clone(), Tags::read(file)),
+        Source::Link(track) => {
+            let folder = downloads.folder.lock().unwrap();
+            downloads.downloader.fetch(&track.url, folder.path())?
+        }
+    };
     for (slot, given) in
         [(&mut tags.title, &args.title), (&mut tags.artist, &args.artist), (&mut tags.genre, &args.genre)]
     {
@@ -142,7 +169,7 @@ fn make(file: &Path, args: &Args) -> Result<String> {
         vocals,
         ..Default::default()
     };
-    let made = make_song(file, &args.out, &tags, &settings)?;
+    let made = make_song(&file, &args.out, &tags, &settings)?;
     let levels: Vec<String> = made.charts.iter().map(|c| format!("{} {}", c.difficulty.name(), c.level)).collect();
     let mut report = format!("ok    {}: {:.2} BPM, {}", tags.title, made.song.grid.bpm, levels.join(", "));
     report += match made.song.tempo {

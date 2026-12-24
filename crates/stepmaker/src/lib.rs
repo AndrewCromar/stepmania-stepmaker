@@ -16,12 +16,14 @@ mod audio;
 mod charts;
 mod dsp;
 mod lead;
+mod link;
 mod rng;
 pub mod sm;
 mod tempo;
 
 pub use audio::{Audio, EXTENSIONS, Tags, is_audio};
 pub use charts::{Chart, Difficulty, Note, Row};
+pub use link::{Downloader, Track, is_link};
 pub use tempo::{Grid, Tempo};
 
 use anyhow::{Context, Result, ensure};

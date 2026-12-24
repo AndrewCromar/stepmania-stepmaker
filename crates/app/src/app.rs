@@ -1,10 +1,10 @@
 //! The window.
 
-use crate::queue::{Entry, Queue, State};
+use crate::queue::{Entry, Install, Queue, State};
 use eframe::egui::{self, Align, Button, Color32, Layout, RichText, TextEdit, TextureHandle, vec2};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
-use stepmaker::{EXTENSIONS, Settings, Speed, Tempo};
+use stepmaker::{EXTENSIONS, Settings, Speed, Tempo, is_link};
 
 const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
 const AMBER: Color32 = Color32::from_rgb(235, 180, 80);
@@ -15,6 +15,8 @@ enum Picked {
     Songs(Vec<PathBuf>),
     SongsFolder(PathBuf),
     Output(PathBuf),
+    /// The game's Songs folder, if it was found.
+    Detected(Option<PathBuf>),
 }
 
 enum Action {
@@ -25,8 +27,12 @@ enum Action {
 
 pub struct App {
     queue: Queue,
-    /// The game's Songs folder.
+    /// What's typed in the link box.
+    link: String,
+    /// The game's Songs folder. Empty until it's known.
     songs_folder: PathBuf,
+    /// Did looking for the game come up empty?
+    not_found: bool,
     /// Pack folder inside it, which is the group name in the game.
     mix: String,
     /// Mixes already in the Songs folder.
@@ -49,15 +55,17 @@ impl App {
             }
         });
         let load = |key| cc.storage.and_then(|s| s.get_string(key)).filter(|v| !v.is_empty());
-        let songs_folder = load("songs folder").map_or_else(default_songs_folder, PathBuf::from);
+        let songs_folder = load("songs folder").map_or_else(|| usual_songs_folder().unwrap_or_default(), PathBuf::from);
         let mix = load("mix").unwrap_or_else(|| "My Songs".into());
         let ctx = cc.egui_ctx.clone();
         let queue = Queue::new(move || ctx.request_repaint());
         queue.add(songs);
         App {
             queue,
+            link: String::new(),
             mixes: list_mixes(&songs_folder),
             songs_folder,
+            not_found: false,
             mix,
             advanced: load("advanced").is_some_and(|v| v == "yes"),
             selected: None,
@@ -73,7 +81,7 @@ impl App {
             && !name.starts_with('.')
             && !name.ends_with('.')
             && !name.contains(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c));
-        usable.then(|| self.songs_folder.join(name))
+        (usable && !self.songs_folder.as_os_str().is_empty()).then(|| self.songs_folder.join(name))
     }
 
     /// Dialogs run on their own thread so the window keeps responding.
@@ -100,6 +108,9 @@ impl App {
 
     fn take_news(&mut self, ctx: &egui::Context) {
         let new = self.queue.update();
+        if self.cover.as_ref().is_some_and(|(shown, _)| new.contains(shown)) {
+            self.cover = None;
+        }
         if !self.advanced
             && let Some(pack) = self.pack()
         {
@@ -107,7 +118,7 @@ impl App {
                 self.queue.make(id, &pack, false);
             }
         }
-        if self.selected.is_none() {
+        if !self.queue.entries.iter().any(|e| Some(e.id) == self.selected) {
             self.selected = self.queue.entries.first().map(|e| e.id);
         }
         if let Some(receive) = &self.picked {
@@ -118,14 +129,87 @@ impl App {
                     self.songs_folder = folder;
                 }
                 Ok(Picked::Output(folder)) => self.set_output(folder),
+                Ok(Picked::Detected(Some(folder))) => {
+                    // A mix chosen for somewhere else makes an odd group name in the game.
+                    if folder != self.songs_folder {
+                        self.mix = "My Songs".into();
+                    }
+                    self.mixes = list_mixes(&folder);
+                    self.songs_folder = folder;
+                }
+                Ok(Picked::Detected(None)) => {
+                    self.not_found = true;
+                    self.picked = None;
+                    return;
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(_) => {}
             }
             self.picked = None;
+            self.not_found = false;
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
             self.queue.add(dropped);
+        }
+    }
+
+    fn detect_button(&mut self, ui: &mut egui::Ui) {
+        let button = ui.add_enabled(self.picked.is_none(), Button::new("Autodetect"));
+        if button.on_hover_text("Look for the game's Songs folder").clicked() {
+            self.pick(ui.ctx(), || Some(Picked::Detected(usual_songs_folder().or_else(search_for_game))));
+        }
+    }
+
+    /// What to say when there's nowhere to put songs yet.
+    fn no_output(&self) -> &'static str {
+        if self.not_found {
+            "Couldn't find the game. Choose its Songs folder yourself"
+        } else if self.songs_folder.as_os_str().is_empty() {
+            "Where's the game's Songs folder?"
+        } else {
+            "Choose a folder"
+        }
+    }
+
+    /// The box for adding songs from the web. Expects a right-to-left layout.
+    fn link_box(&mut self, ui: &mut egui::Ui) {
+        if !self.queue.takes_links() {
+            let (button, text) = match &self.queue.install {
+                Install::Idle => ("Download yt-dlp", "To use links, this needs yt-dlp, a free downloader".into()),
+                Install::Running => ("Download yt-dlp", "Getting yt-dlp…".into()),
+                Install::Failed(why) => ("Try again", format!("Couldn't get yt-dlp: {why}")),
+            };
+            let running = self.queue.install == Install::Running;
+            let clicked = ui.add_enabled(!running, Button::new(button)).clicked();
+            if running {
+                ui.spinner();
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(text).truncate()));
+            if clicked {
+                self.queue.install_downloader();
+            }
+            return;
+        }
+        if self.queue.downloading() && ui.button("Stop downloads").clicked() {
+            self.queue.stop_downloads();
+        }
+        let links: Vec<String> = self.link.split_whitespace().filter(|l| is_link(l)).map(String::from).collect();
+        let empty = self.link.trim().is_empty();
+        let button = ui.add_enabled(empty || !links.is_empty(), Button::new(if empty { "Paste" } else { "Get" }));
+        let get = button.clicked();
+        let hint = "Paste a song or playlist link";
+        let field = ui.add(TextEdit::singleline(&mut self.link).hint_text(hint).desired_width(f32::INFINITY));
+        if get && empty {
+            field.request_focus();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (get || entered) && !links.is_empty() {
+            for link in links {
+                self.queue.add_link(&link);
+            }
+            self.link.clear();
         }
     }
 
@@ -160,9 +244,13 @@ impl App {
                             dialog.set_directory(start).pick_folder().map(Picked::Output)
                         });
                     }
+                    self.detect_button(ui);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| match self.pack() {
+                        _ if self.not_found => {
+                            drop(ui.add(egui::Label::new(RichText::new(self.no_output()).color(RED)).truncate()))
+                        }
                         Some(pack) => drop(ui.add(egui::Label::new(pack.display().to_string()).truncate())),
-                        None => drop(ui.colored_label(RED, "Choose a folder")),
+                        None => drop(ui.colored_label(RED, self.no_output())),
                     });
                 });
             });
@@ -170,6 +258,9 @@ impl App {
         });
         egui::Panel::bottom("input").show(ui, |ui| {
             ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.link_box(ui));
+            });
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(self.picked.is_none(), |ui| {
                     if ui.button("Input folder…").clicked() {
@@ -210,6 +301,7 @@ impl App {
                 for entry in &self.queue.entries {
                     let (color, status) = match &entry.state {
                         State::Ready | State::Waiting => (ui.visuals().weak_text_color(), "waiting"),
+                        State::Fetching => (AMBER, "getting…"),
                         State::Working => (AMBER, "making…"),
                         State::Done => (GREEN, "done"),
                         State::AlreadyThere => (AMBER, "already there, skipped"),
@@ -257,10 +349,13 @@ impl App {
                         dialog.set_directory(start).pick_folder().map(Picked::SongsFolder)
                     });
                 }
+                self.detect_button(ui);
                 ui.add(egui::Label::new(RichText::new(self.songs_folder.display().to_string()).weak()).truncate());
             });
         });
-        if self.pack().is_none() {
+        if self.not_found || self.songs_folder.as_os_str().is_empty() {
+            ui.colored_label(RED, self.no_output());
+        } else if self.pack().is_none() {
             ui.colored_label(RED, "Give the mix a name without any of these: \\ / : * ? \" < > |");
         }
     }
@@ -300,6 +395,7 @@ impl App {
                     ui.label(format!("{busy} to go"));
                     ui.spinner();
                 }
+                self.link_box(ui);
             });
         });
     }
@@ -334,6 +430,7 @@ impl App {
                 let (color, status) = match &entry.state {
                     State::Ready => (ui.visuals().weak_text_color(), "ready".to_string()),
                     State::Waiting => (ui.visuals().weak_text_color(), "waiting".into()),
+                    State::Fetching => (AMBER, "getting…".into()),
                     State::Working => (AMBER, "making…".into()),
                     State::Done | State::AlreadyThere if edited => (AMBER, "changed, make again".into()),
                     State::Done => (GREEN, entry.made.as_ref().map_or("done".into(), |m| format!("{:.1} BPM", m.bpm))),
@@ -363,6 +460,10 @@ impl App {
             ui.horizontal_top(|ui| {
                 if let Some((_, Some(cover))) = &self.cover {
                     ui.add(egui::Image::new(cover).fit_to_exact_size(vec2(110.0, 110.0)).corner_radius(6));
+                }
+                // The download brings its own details, so wait for those.
+                if entry.unfetched() {
+                    ui.disable();
                 }
                 egui::Grid::new("tags").num_columns(2).show(ui, |ui| {
                     let tags = &mut entry.tags;
@@ -490,7 +591,7 @@ fn timing(ui: &mut egui::Ui, settings: &mut Settings) {
 fn result(ui: &mut egui::Ui, entry: &Entry, pack: Option<&Path>) -> Option<Action> {
     let mut action = None;
     if let State::Failed(why) = &entry.state {
-        ui.colored_label(RED, format!("Couldn't make this song: {why}"));
+        ui.colored_label(RED, format!("Couldn't {} this song: {why}", if entry.unfetched() { "get" } else { "make" }));
     }
     if entry.state == State::AlreadyThere {
         ui.label("This mix already has a song with this name, so it was left alone.");
@@ -526,7 +627,11 @@ fn result(ui: &mut egui::Ui, entry: &Entry, pack: Option<&Path>) -> Option<Actio
                 action = Some(Action::Replace(entry.id));
             }
         } else {
-            let name = if entry.made.is_some() { "Make again" } else { "Make this song" };
+            let name = match entry.made {
+                _ if entry.unfetched() => "Try again",
+                Some(_) => "Make again",
+                None => "Make this song",
+            };
             if ui.add_enabled(can, Button::new(name)).clicked() {
                 action = Some(Action::Make(entry.id));
             }
@@ -570,7 +675,7 @@ impl eframe::App for App {
 fn drop_hint(ui: &mut egui::Ui, below: &str) {
     ui.add_space(ui.available_height() * 0.4);
     ui.vertical_centered(|ui| {
-        ui.heading("Drop songs or folders here");
+        ui.heading("Drop songs or folders here, or paste a link");
         ui.weak(below);
     });
 }
@@ -596,16 +701,50 @@ fn list_mixes(songs: &Path) -> Vec<String> {
     names
 }
 
-/// The Songs folder of whichever game is installed.
-fn default_songs_folder() -> PathBuf {
+/// The Songs folder of whichever game is installed in the usual way.
+fn usual_songs_folder() -> Option<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
+    let games = ["Project OutFox", "StepMania 5.1", "StepMania 5", "ITGmania"];
     let mut places = vec![];
     if let Some(data) = std::env::var_os("APPDATA").map(PathBuf::from) {
-        places.extend(["Project OutFox", "StepMania 5.1", "StepMania 5"].map(|n| data.join(n)));
+        places.extend(games.map(|n| data.join(n)));
+    }
+    if cfg!(target_os = "macos") {
+        places.extend(games.map(|n| home.join("Library/Application Support").join(n)));
     }
     places.extend([".project-outfox", ".stepmania-5.1", ".stepmania-5.0", ".itgmania"].map(|n| home.join(n)));
-    let found = places.into_iter().map(|p| p.join("Songs")).find(|p| p.is_dir());
-    found.unwrap_or_else(|| home.join("Stepmaker Songs"))
+    places.into_iter().map(|p| p.join("Songs")).find(|p| p.is_absolute() && p.is_dir())
+}
+
+/// Look for a game that was just unpacked somewhere, and keeps its songs next to it.
+fn search_for_game() -> Option<PathBuf> {
+    let home = std::env::home_dir().unwrap_or_default();
+    let mut places: Vec<PathBuf> =
+        ["Games", "Downloads", "Desktop", "Documents", "Applications"].iter().map(|n| home.join(n)).collect();
+    places.push(home);
+    if cfg!(windows) {
+        places.extend(
+            [r"C:\Games", r"C:\Program Files", r"C:\Program Files (x86)", r"C:\", r"D:\Games", r"D:\"]
+                .map(PathBuf::from),
+        );
+    } else {
+        places.extend(["/Applications", "/opt", "/usr/local/games"].map(PathBuf::from));
+    }
+    places.iter().find_map(|p| find_game(p, 2))
+}
+
+/// The Songs folder of a game at most `depth` folders below `folder`.
+fn find_game(folder: &Path, depth: usize) -> Option<PathBuf> {
+    let has = |name: &str| folder.join(name).is_dir();
+    if has("Songs") && has("Announcers") && (has("Themes") || has("Appearance")) {
+        return Some(folder.join("Songs"));
+    }
+    let inside = std::fs::read_dir(folder).ok().filter(|_| depth > 0)?;
+    // Links are skipped, as they can lead anywhere.
+    let mut folders: Vec<PathBuf> =
+        inside.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect();
+    folders.sort();
+    folders.iter().find_map(|f| find_game(f, depth - 1))
 }
 
 fn open(folder: &Path) {
@@ -698,6 +837,81 @@ mod tests {
         // A name that would escape the Songs folder is refused.
         harness.state_mut().mix = "../elsewhere".into();
         assert!(harness.state().pack().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_game() {
+        let dir = std::env::temp_dir().join(format!("stepmaker-game-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a/Songs")).unwrap();
+        assert_eq!(find_game(&dir, 2), None, "any old Songs folder isn't a game");
+        for part in ["Songs", "Announcers", "Appearance"] {
+            std::fs::create_dir_all(dir.join("b/OutFox").join(part)).unwrap();
+        }
+        assert_eq!(find_game(&dir, 2), Some(dir.join("b/OutFox/Songs")));
+        assert_eq!(find_game(&dir, 1), None);
+
+        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| App::new(cc, vec![]));
+        let send = |harness: &mut Harness<App>, found| {
+            let (send, receive) = channel();
+            send.send(Picked::Detected(found)).unwrap();
+            harness.state_mut().picked = Some(receive);
+            harness.run_steps(3);
+        };
+        // With no game there must be nowhere to put songs, rather than a wrong guess.
+        harness.state_mut().songs_folder = PathBuf::new();
+        harness.state_mut().queue = Queue::with_downloader(stepmaker::Downloader::with_program("/none".into()), || {});
+        harness.run_steps(3);
+        assert!(harness.state().pack().is_none());
+        harness.get_by_label("Download yt-dlp");
+        shot(&mut harness, "first-run");
+        send(&mut harness, None);
+        assert!(harness.state().not_found);
+        shot(&mut harness, "not-found");
+        harness.state_mut().mix = "Downloads".into();
+        send(&mut harness, Some(dir.join("b/OutFox/Songs")));
+        assert_eq!(harness.state().pack(), Some(dir.join("b/OutFox/Songs/My Songs")));
+        assert!(!harness.state().not_found);
+        harness.get_by_label("Autodetect");
+        shot(&mut harness, "found");
+        harness.state_mut().advanced = true;
+        harness.run_steps(3);
+        shot(&mut harness, "found-advanced");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paste_a_link() {
+        let dir = std::env::temp_dir().join(format!("stepmaker-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| App::new(cc, vec![]));
+        let ctx = harness.ctx.clone();
+        let downloader = crate::queue::tests::fake_downloader(&dir);
+        harness.state_mut().queue = Queue::with_downloader(downloader, move || ctx.request_repaint());
+        harness.state_mut().set_output(dir.join("Songs/Web"));
+        harness.state_mut().link = "https://example.com/playlist".into();
+        harness.run_steps(3);
+        shot(&mut harness, "link-pasted");
+        harness.get_by_label("Get").click();
+        harness.run_steps(2);
+        assert!(harness.state().link.is_empty());
+        wait(&mut harness, |app| app.queue.entries.len() == 3 && app.queue.entries.iter().all(|e| !e.busy()));
+        shot(&mut harness, "link-done");
+        assert!(dir.join("Songs/Web/Band - Song 1/song.sm").exists());
+        assert!(dir.join("Songs/Web/Band - Song 3/song.sm").exists());
+
+        // What failed can be tried again from the advanced view.
+        std::fs::write(dir.join("fixed"), "").unwrap();
+        let failed = harness.state().queue.entries[1].id;
+        harness.state_mut().advanced = true;
+        harness.state_mut().selected = Some(failed);
+        harness.run_steps(3);
+        shot(&mut harness, "link-failed");
+        harness.get_by_label("Try again").click();
+        harness.run_steps(2);
+        wait(&mut harness, |app| app.queue.entries.iter().all(|e| !e.busy()));
+        assert_eq!(harness.state().queue.entries[1].state, State::Ready);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

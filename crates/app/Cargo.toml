@@ -13,9 +13,12 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+# Not used directly: eframe leaves copy and paste out unless this asks for it.
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rfd = "0.18"
 stepmaker = { path = "../stepmaker" }
+tempfile = "3"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
