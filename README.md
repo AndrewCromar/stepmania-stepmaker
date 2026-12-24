@@ -12,50 +12,57 @@ Beginner to Challenge.
 - **Feet alternate** without crossovers, and holds land on long sung notes.
 - **Tempo changes are followed**, for songs not played to a click.
 
-## Install
+## Get it
 
-You need Python 3.9 or newer, [ffmpeg](https://ffmpeg.org/download.html) and numpy.
+Download the newest version from [Releases](https://github.com/AndrewCromar/stepmania-stepmaker/releases),
+unpack it and open:
 
-```bash
-git clone https://github.com/AndrewCromar/stepmania-stepmaker
-cd stepmania-stepmaker
-pip install -r requirements.txt
-```
+| System | Open |
+|---|---|
+| Windows | `stepmania-stepmaker.exe` |
+| Linux | `stepmania-stepmaker` |
+| Mac | `Stepmaker.app` |
 
-On Arch Linux, use `sudo pacman -S ffmpeg python-numpy` instead of `pip`.
+The programs aren't signed. If Windows warns you, choose **More info**, then
+**Run anyway**. On a Mac, try to open it once, then allow it under
+**System Settings > Privacy & Security**.
 
 ## Use
 
-```bash
-python3 stepmaker.py song.mp3
-python3 stepmaker.py ~/Music/road-trip -o "Road Trip"
-```
+1. Check the output folder at the top. It should be a folder inside the game's
+   `Songs` folder, and **its name is the group you'll see in the game**.
+2. Drop in songs, or folders of them. Steps get made right away.
+3. Restart the game.
 
-Give it files, folders or both. The `-o` folder is the pack, and **its name is
-the group you'll see in the game**. Copy that folder into the game's `Songs`
-folder and restart the game. For Project OutFox on Linux that's
-`~/.project-outfox/Songs`.
+MP3, OGG, FLAC, WAV and M4A work as they are. Opus and WMA need
+[ffmpeg](https://ffmpeg.org/download.html) installed.
 
 Title, artist, genre and cover art come from the file's tags. If there are
 none, a name like `Artist - Title.mp3` works too.
 
 ## Fixing a song
 
-Songs already made are skipped, so add `--force` to redo one.
+Press **Advanced** before adding the song, or select it there afterwards.
+Change what's wrong, then press **Make again**.
 
 | Problem | Try |
 |---|---|
-| Arrows crawl or fly, but land on the beat | `--bpm` with double or half the BPM it printed |
-| Every arrow is early or late by the same amount | `--nudge 20` (later) or `--nudge -20` (earlier), in milliseconds |
-| Measures start on the wrong beat | `--first-beat 1.25`, in seconds |
-| Not sure if it's in sync | `--preview` writes an mp3 with a tick on every Hard step |
+| Arrows crawl or fly, but land on the beat | Speed: **Double** or **Half** |
+| Every arrow is early or late by the same amount | **Later** or **Earlier** |
+| Measures start on the wrong beat | **+1**, **+2** or **+3 beats** |
 
 If *every* song is off by the same amount, it's probably audio delay. Fix that
 in the game's settings instead.
 
-Other options: `-j 4` works on four songs at once, and `--vocals FOLDER` uses
-isolated vocal tracks you've already made, named `<song file name>.ogg`. Run
-`python3 stepmaker.py --help` for the full list.
+## Command line
+
+The download also has `stepmaker`, which does the same without a window:
+
+```bash
+stepmaker ~/Music/road-trip -o "Road Trip"
+```
+
+Run `stepmaker --help` for all the options.
 
 ## Limits
 
@@ -71,13 +78,16 @@ isolated vocal tracks you've already made, named `<song file name>.ogg`. Run
 Packs contain a copy of the music. Only share ones whose music you have
 permission to share. This repo ignores audio files and charts for that reason.
 
-## Tests
+## Building
 
-The tests synthesise their own songs, so no music is needed.
+With [Rust](https://rustup.rs) installed:
 
 ```bash
-python3 -m unittest discover tests
+cargo run --release -p stepmaker-app
+cargo test --release
 ```
+
+The engine is a library in `crates/stepmaker`, so other programs can use it.
 
 ## Credits
 
