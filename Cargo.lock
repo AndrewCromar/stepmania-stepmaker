@@ -3276,7 +3276,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stepmaker"
-version = "2.0.0-alpha.3.7"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "image",
@@ -3294,7 +3294,7 @@ dependencies = [
 
 [[package]]
 name = "stepmaker-app"
-version = "2.0.0-alpha.3.7"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3310,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "stepmaker-cli"
-version = "2.0.0-alpha.3.7"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
