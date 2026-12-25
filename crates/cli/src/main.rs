@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use stepmaker::{
-    Audio, Cut, Downloader, Settings, Speed, TRIES, Tags, Tempo, Track, back_up, backup_folder, existing_song,
-    folder_name, is_audio, is_link, make_song, may_pass, pause_after,
+    Audio, Cut, Downloader, Settings, Shelf, Speed, TRIES, Tags, Tempo, Track, back_up, backup_folder, existing_song,
+    folder_name, is_audio, is_link, make_song_in, may_pass, pause_after,
 };
 
 /// Turn audio files into StepMania / Project OutFox songs.
@@ -151,6 +151,14 @@ fn find_audio(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
 
 /// Make one song and describe the result.
 fn make(song: &Source, downloads: &Downloads, args: &Args) -> Result<String> {
+    // Look before downloading.
+    let mut home = None;
+    if let Source::Link(track) = song {
+        home = Shelf::new(&args.out).find(track).map(|(folder, _)| folder.to_path_buf());
+        if home.is_some() && !args.force {
+            return Ok(format!("skip  {}: already made (use --force to replace it)", track.title));
+        }
+    }
     let (file, mut tags) = match song {
         Source::File(file) => (file.clone(), Tags::read(file)),
         Source::Link(track) => {
@@ -165,7 +173,7 @@ fn make(song: &Source, downloads: &Downloads, args: &Args) -> Result<String> {
             slot.clone_from(value);
         }
     }
-    let target = args.out.join(folder_name(&tags));
+    let target = home.unwrap_or_else(|| args.out.join(folder_name(&tags)));
     if existing_song(&target).is_some() {
         if !args.force {
             return Ok(format!("skip  {}: already made (use --force to replace it)", tags.title));
@@ -192,7 +200,7 @@ fn make(song: &Source, downloads: &Downloads, args: &Args) -> Result<String> {
         full_length: args.full_length,
         ..Default::default()
     };
-    let made = make_song(&file, &args.out, &tags, &settings)?;
+    let made = make_song_in(&file, &target, &tags, &settings)?;
     let levels: Vec<String> = made.charts.iter().map(|c| format!("{} {}", c.difficulty.name(), c.level)).collect();
     let mut report = format!("ok    {}: {:.2} BPM, {}", tags.title, made.song.grid.bpm, levels.join(", "));
     report += match made.song.tempo {

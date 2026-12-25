@@ -198,6 +198,7 @@ impl Downloader {
         let thumbnail = files.iter().find(|p| is_picture(p)).and_then(|p| std::fs::read(p).ok());
         tags.cover = thumbnail.and_then(|bytes| art::cover(&bytes).ok()).map(|bytes| (bytes, "jpg"));
         tags.wide_art = true;
+        tags.link = Some(url.into());
 
         let extension = audio.extension().unwrap_or_default().to_string_lossy();
         let named = own.path().join(format!("{}.{extension}", folder_name(&tags)));

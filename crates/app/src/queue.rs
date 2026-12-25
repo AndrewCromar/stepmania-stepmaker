@@ -6,8 +6,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use stepmaker::{
-    Difficulty, Downloader, Existing, Settings, TRIES, Tags, Tempo, Track, back_up, backup_folder, existing_song,
-    folder_name, is_audio, make_song_in, may_pass, pause_after, reopen,
+    Difficulty, Downloader, Existing, Settings, Shelf, TRIES, Tags, Tempo, Track, back_up, backup_folder,
+    existing_song, folder_name, is_audio, make_song_in, may_pass, pause_after, reopen,
 };
 use tempfile::TempDir;
 
@@ -25,6 +25,8 @@ pub struct Entry {
     home: Option<PathBuf>,
     /// What was asked for that time, to notice later edits.
     asked: Option<(Tags, Settings, PathBuf)>,
+    /// The mix whose song this will replace once it's downloaded.
+    replaces_in: Option<PathBuf>,
 }
 
 struct Link {
@@ -263,7 +265,18 @@ impl Queue {
     fn push(&mut self, source: PathBuf, link: Option<Link>, tags: Tags, state: State) -> usize {
         self.next_id += 1;
         let (settings, id) = (Settings::default(), self.next_id);
-        self.entries.push(Entry { id, source, link, tags, settings, state, made: None, home: None, asked: None });
+        self.entries.push(Entry {
+            id,
+            source,
+            link,
+            tags,
+            settings,
+            state,
+            made: None,
+            home: None,
+            asked: None,
+            replaces_in: None,
+        });
         id
     }
 
@@ -278,10 +291,11 @@ impl Queue {
         self.fetch(id);
     }
 
-    /// Forget an earlier failure to get `url`. False if it's already in the list.
+    /// Forget an earlier failure to get `url`, or that it was already there. False if it's already in the list.
     fn make_room(&mut self, url: &str) -> bool {
         let same = |e: &Entry| e.link.as_ref().is_some_and(|l| l.url == url);
-        self.entries.retain(|e| !(same(e) && e.unfetched() && matches!(e.state, State::Failed(_))));
+        let settled = |e: &Entry| matches!(e.state, State::Failed(_) | State::AlreadyThere(_));
+        self.entries.retain(|e| !(same(e) && e.unfetched() && settled(e)));
         !self.entries.iter().any(same)
     }
 
@@ -325,16 +339,32 @@ impl Queue {
         });
     }
 
-    /// Swap a looked-up link for the songs it leads to.
-    fn expand(&mut self, id: usize, tracks: Vec<Track>) {
+    /// Swap a looked-up link for the songs it leads to. Songs that `pack`
+    /// already has are pointed out instead of downloaded.
+    fn expand(&mut self, id: usize, tracks: Vec<Track>, pack: Option<&Path>) {
         let Some(at) = self.entries.iter().position(|e| e.id == id) else { return };
         self.entries.remove(at);
+        let shelf = pack.map(Shelf::new);
         for track in tracks {
             if self.make_room(&track.url) {
+                let there = shelf.as_ref().and_then(|s| s.find(&track)).map(|(f, kind)| (f.to_path_buf(), kind));
+                if let Some((home, _)) = &there {
+                    // Never have two entries for the same finished song.
+                    let same = |e: &Entry| e.home.as_ref() == Some(home);
+                    self.entries.retain(|e| e.busy() || !same(e));
+                    if self.entries.iter().any(same) {
+                        continue;
+                    }
+                }
                 let tags = Tags { title: track.title, artist: track.artist, ..Default::default() };
                 let link = Link { url: track.url, is_song: true, alive: Arc::new(()) };
                 let id = self.push(PathBuf::new(), Some(link), tags, State::Waiting);
-                self.fetch(id);
+                match there {
+                    Some((home, kind)) => {
+                        self.with(id, |e| (e.home, e.state) = (Some(home), State::AlreadyThere(kind)));
+                    }
+                    None => self.fetch(id),
+                }
             }
         }
     }
@@ -376,7 +406,8 @@ impl Queue {
     }
 
     /// Take in what the worker threads have done. Returns songs that are new.
-    pub fn update(&mut self) -> Vec<usize> {
+    /// `pack` is where songs are going, to see what it already has.
+    pub fn update(&mut self, pack: Option<&Path>) -> Vec<usize> {
         let mut new = vec![];
         while let Ok(event) = self.events.try_recv() {
             match event {
@@ -388,7 +419,7 @@ impl Queue {
                 }
                 Event::Installed(Ok(downloader)) => (self.downloader, self.install) = (downloader, Install::Idle),
                 Event::Installed(Err(why)) => self.install = Install::Failed(why),
-                Event::Listed(id, Ok(tracks)) => self.expand(id, tracks),
+                Event::Listed(id, Ok(tracks)) => self.expand(id, tracks, pack),
                 Event::Retrying(id, attempt) => self.with(id, |e| e.state = State::Retrying(attempt)),
                 Event::Fetching(id) => self.with(id, |e| e.state = State::Fetching),
                 Event::Fetched(id, Ok((source, tags))) => self.with(id, |e| {
@@ -415,11 +446,23 @@ impl Queue {
         }
     }
 
+    /// Make a downloaded song that was waiting to replace one. False if it wasn't.
+    pub fn finish_replacing(&mut self, id: usize) -> bool {
+        let mix = self.entries.iter_mut().find(|e| e.id == id).and_then(|e| e.replaces_in.take());
+        if let Some(pack) = &mix {
+            self.make(id, pack, true);
+        }
+        mix.is_some()
+    }
+
     /// Make one song. `replace` allows overwriting a song we didn't make.
     /// A song whose download failed is downloaded again instead.
     pub fn make(&mut self, id: usize, pack: &Path, replace: bool) {
         if self.entries.iter().any(|e| e.id == id && e.unfetched()) {
             if !self.entries.iter().any(|e| e.id == id && e.busy()) {
+                if replace {
+                    self.with(id, |e| e.replaces_in = Some(pack.to_path_buf()));
+                }
                 self.fetch(id);
             }
             return;
@@ -576,7 +619,7 @@ pub mod tests {
         while !done(queue) {
             assert!(start.elapsed() < Duration::from_secs(30), "timed out");
             std::thread::sleep(Duration::from_millis(10));
-            queue.update();
+            queue.update(None);
         }
     }
 
@@ -653,6 +696,41 @@ echo "{\"title\": \"Band - Song ${last##*/} (Official Video)\"}"
         assert!(queue.entries.iter().all(|e| !e.unfetched()));
         assert_eq!(std::fs::read_to_string(dir.join("fetched")).unwrap().lines().count(), 4);
 
+        // Another time, the list is checked against the mix before downloading.
+        // Song 2 was never made, and a song known by its link may be renamed.
+        std::fs::rename(pack.join("Band - Song 3"), pack.join("My favourite")).unwrap();
+        let sm = std::fs::read_to_string(pack.join("My favourite/song.sm")).unwrap();
+        std::fs::remove_file(dir.join("fetched")).unwrap();
+        let mut later = Queue::with_downloader(fake_downloader(&dir), || {});
+        later.add_link(link);
+        let start = Instant::now();
+        while later.entries.len() != 3 || !idle(&later) {
+            assert!(start.elapsed() < Duration::from_secs(30), "stuck");
+            later.update(Some(&pack));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let there = State::AlreadyThere(Existing::Current);
+        let states: Vec<State> = later.entries.iter().map(|e| e.state.clone()).collect();
+        assert_eq!(states, [there.clone(), State::Ready, there]);
+        let fetched = || std::fs::read_to_string(dir.join("fetched")).unwrap();
+        assert_eq!(fetched().lines().collect::<Vec<_>>(), ["https://example.com/2"]);
+        // Replacing downloads just those, and keeps each in its own folder.
+        for id in later.replaceable() {
+            later.make(id, &pack, true);
+        }
+        let start = Instant::now();
+        while later.entries.iter().filter(|e| e.state == State::Done).count() != 2 {
+            assert!(start.elapsed() < Duration::from_secs(60), "stuck");
+            for id in later.update(Some(&pack)) {
+                assert!(later.finish_replacing(id));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fetched().lines().count(), 3);
+        assert!(pack.join("My favourite/song.sm").exists() && !pack.join("Band - Song 3").exists());
+        assert_eq!(std::fs::read_to_string(pack.join("My favourite/song.sm")).unwrap(), sm);
+        drop(later);
+
         queue.add_link("https://example.com/nothing");
         wait(&mut queue, idle);
         assert_eq!(queue.entries[3].state, State::Failed("no such playlist".into()));
@@ -667,7 +745,7 @@ echo "{\"title\": \"Band - Song ${last##*/} (Official Video)\"}"
         stopped.add_link(link);
         stopped.stop_downloads();
         std::thread::sleep(Duration::from_millis(300));
-        stopped.update();
+        stopped.update(None);
         assert!(stopped.entries.is_empty(), "a stopped link came back");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -720,7 +798,7 @@ echo "{\"title\": \"Band - Song ${last##*/} (Official Video)\"}"
         wait(&mut queue, |q| q.entries.len() == 3);
         queue.add(vec![music.clone()]);
         std::thread::sleep(Duration::from_millis(200));
-        queue.update();
+        queue.update(None);
         assert_eq!(queue.entries.len(), 3, "the same files were added twice");
 
         queue.make_all(&pack);

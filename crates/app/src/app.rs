@@ -135,15 +135,17 @@ impl App {
     }
 
     fn take_news(&mut self, ctx: &egui::Context) {
-        let new = self.queue.update();
+        let pack = self.pack();
+        let mut new = self.queue.update(pack.as_deref());
         if self.cover.as_ref().is_some_and(|(shown, _)| new.contains(shown)) {
             self.cover = None;
         }
         for entry in self.queue.entries.iter_mut().filter(|e| new.contains(&e.id)) {
             entry.settings.full_length = self.full_length;
         }
+        new.retain(|id| !self.queue.finish_replacing(*id));
         if !self.advanced
-            && let Some(pack) = self.pack()
+            && let Some(pack) = pack
         {
             for id in new {
                 self.queue.make(id, &pack, false);
@@ -318,19 +320,19 @@ impl App {
                         }
                     } else if !entries.is_empty() {
                         ui.label("All done");
-                        let old = self.queue.replaceable();
-                        let text = if old.len() == 1 {
-                            "Replace 1 existing song".into()
-                        } else {
-                            format!("Replace {} existing songs", old.len())
-                        };
-                        if !old.is_empty()
-                            && let Some(pack) = self.pack()
-                            && ui.button(text).on_hover_text("The old versions are kept as backups").clicked()
-                        {
-                            for id in old {
-                                self.queue.make(id, &pack, true);
-                            }
+                    }
+                    // Offered while other songs are still coming in, too.
+                    let old = self.queue.replaceable();
+                    let text = match old.len() {
+                        1 => "Replace 1 existing song".into(),
+                        n => format!("Replace {n} existing songs"),
+                    };
+                    if !old.is_empty()
+                        && let Some(pack) = self.pack()
+                        && ui.button(text).on_hover_text("The old versions are kept as backups").clicked()
+                    {
+                        for id in old {
+                            self.queue.make(id, &pack, true);
                         }
                     }
                 });

@@ -53,6 +53,8 @@ then made like any other.
   **Download yt-dlp** once and the app gets the official one and keeps it up to date.
   If you installed it yourself, update it when links stop working.
 - The video's picture becomes a banner and background that fit the game's wide layout.
+- Songs the mix already has are found by their link or name and aren't downloaded again,
+  unless you choose to replace them.
 - A playlist link adds every song in it. A link to one song in a playlist adds only that song.
 - Sites sometimes refuse a download for no clear reason, so each song gets up to 10 tries.
   To retry songs that still failed, paste the same link again.

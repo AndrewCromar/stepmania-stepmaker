@@ -186,6 +186,8 @@ pub struct Tags {
     pub cover: Option<(Vec<u8>, &'static str)>,
     /// Make a wide banner and background from the cover, instead of using it as it is.
     pub wide_art: bool,
+    /// The web page it was downloaded from.
+    pub link: Option<String>,
 }
 
 impl Tags {

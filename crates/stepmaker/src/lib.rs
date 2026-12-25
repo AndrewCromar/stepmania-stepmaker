@@ -26,11 +26,13 @@ mod tempo;
 
 pub use audio::{Audio, EXTENSIONS, Tags, is_audio};
 pub use charts::{Chart, Difficulty, Note, Row};
+mod shelf;
 pub mod update;
 
 pub use cut::{Cut, LONG};
 pub use existing::{Existing, back_up, backup_folder, existing_song, reopen, songs_in};
 pub use link::{Downloader, TRIES, Track, is_link, may_pass, pause_after};
+pub use shelf::Shelf;
 pub use tempo::{Grid, Tempo};
 
 use anyhow::{Context, Result, ensure};
@@ -253,6 +255,6 @@ pub fn make_song_in(source: &Path, folder: &Path, tags: &Tags, settings: &Settin
     // Written last, so a folder with a chart in it is always complete.
     let sm = sm::write(&header, &song.grid, song.beats(), &charts);
     existing::write(&folder.join("song.sm"), sm.as_bytes())?;
-    existing::mark(folder, &sm, settings, song.speed)?;
+    existing::mark(folder, &sm, settings, song.speed, tags.link.as_deref())?;
     Ok(Made { folder: folder.to_path_buf(), song, charts, seconds: audio.seconds(), cut })
 }

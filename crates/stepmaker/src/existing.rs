@@ -73,7 +73,7 @@ pub fn reopen(folder: &Path) -> Result<(PathBuf, Tags, Settings)> {
     let sm = String::from_utf8_lossy(&sm);
     let get = |key| field(&sm, key).unwrap_or_default();
     let artist = get("ARTIST");
-    let tags = Tags {
+    let mut tags = Tags {
         title: get("TITLE"),
         artist: if artist == "Unknown artist" { String::new() } else { artist },
         genre: get("GENRE"),
@@ -83,6 +83,7 @@ pub fn reopen(folder: &Path) -> Result<(PathBuf, Tags, Settings)> {
     anyhow::ensure!(music.is_file(), "its music is missing");
     let mut settings = Settings::default();
     if let Some(m) = marker(folder) {
+        tags.link = m["link"].as_str().map(String::from);
         settings.bpm = m["bpm"].as_f64();
         settings.first_beat = m["first_beat"].as_f64();
         settings.shift_beats = m["shift_beats"].as_i64().unwrap_or(0) as i32;
@@ -153,7 +154,7 @@ fn date(days: u64) -> (u64, u64, u64) {
 }
 
 /// Note down how a song was made, to recognise it and its settings later.
-pub(crate) fn mark(folder: &Path, sm: &str, settings: &Settings, sped: Speed) -> Result<()> {
+pub(crate) fn mark(folder: &Path, sm: &str, settings: &Settings, sped: Speed, link: Option<&str>) -> Result<()> {
     let speed = match sped {
         Speed::Half => "half",
         Speed::AsDetected => "normal",
@@ -161,6 +162,7 @@ pub(crate) fn mark(folder: &Path, sm: &str, settings: &Settings, sped: Speed) ->
     };
     let notes = json!({
         "version": VERSION,
+        "link": link,
         "chart": fingerprint(sm.as_bytes()),
         "bpm": settings.bpm,
         "first_beat": settings.first_beat,
@@ -179,7 +181,7 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::rename(&new, path).with_context(|| format!("writing {}", path.display()))
 }
 
-fn marker(folder: &Path) -> Option<Value> {
+pub(crate) fn marker(folder: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(folder.join(MARKER)).ok()?).ok()
 }
 
@@ -229,7 +231,7 @@ mod tests {
         assert_eq!(settings.like_bpm, Some(193.2));
 
         let made = Settings { nudge_ms: -15.0, shift_beats: 2, ..Default::default() };
-        mark(&song, ours, &made, Speed::Double).unwrap();
+        mark(&song, ours, &made, Speed::Double, None).unwrap();
         assert_eq!(existing_song(&song), Some(Existing::Current));
         let (_, _, settings) = reopen(&song).unwrap();
         assert_eq!((settings.nudge_ms, settings.shift_beats, settings.speed), (-15.0, 2, Speed::Double));
