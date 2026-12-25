@@ -26,6 +26,7 @@ mod tempo;
 
 pub use audio::{Audio, EXTENSIONS, Tags, is_audio};
 pub use charts::{Chart, Difficulty, Note, Row};
+mod game;
 mod shelf;
 pub mod update;
 
@@ -256,5 +257,6 @@ pub fn make_song_in(source: &Path, folder: &Path, tags: &Tags, settings: &Settin
     let sm = sm::write(&header, &song.grid, song.beats(), &charts);
     existing::write(&folder.join("song.sm"), sm.as_bytes())?;
     existing::mark(folder, &sm, settings, song.speed, tags.link.as_deref())?;
+    game::forget(folder);
     Ok(Made { folder: folder.to_path_buf(), song, charts, seconds: audio.seconds(), cut })
 }

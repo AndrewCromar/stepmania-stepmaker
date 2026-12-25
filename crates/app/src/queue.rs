@@ -545,7 +545,14 @@ enum Outcome {
 
 fn run(job: Job) -> Result<Outcome> {
     let home = job.home.filter(|h| h.parent() == Some(&job.pack));
-    let target = home.unwrap_or_else(|| job.pack.join(folder_name(&job.tags)));
+    let mut target = home.unwrap_or_else(|| job.pack.join(folder_name(&job.tags)));
+    if let (Some(link), None, false) = (&job.tags.link, &job.ours, target.exists()) {
+        // A playlist doesn't always name the artist. Now it's known, look again.
+        let track = Track { url: link.clone(), title: job.tags.title.clone(), artist: job.tags.artist.clone() };
+        if let Some((folder, _)) = Shelf::new(&job.pack).find(&track) {
+            target = folder.to_path_buf();
+        }
+    }
     let ours = job.ours.as_ref() == Some(&target);
     if let Some(existing) = existing_song(&target) {
         if !ours && !job.replace {
@@ -695,6 +702,25 @@ echo "{\"title\": \"Band - Song ${last##*/} (Official Video)\"}"
         wait(&mut queue, |q| q.entries.len() == 3 && idle(q));
         assert!(queue.entries.iter().all(|e| !e.unfetched()));
         assert_eq!(std::fs::read_to_string(dir.join("fetched")).unwrap().lines().count(), 4);
+
+        // A song the list didn't name well is still recognised once it's downloaded.
+        let job = |link: Option<&str>| Job {
+            id: 0,
+            source: dir.join("music.ogg"),
+            pack: pack.clone(),
+            tags: Tags {
+                title: "Song 1 (Album Version)".into(),
+                artist: "Band".into(),
+                link: link.map(String::from),
+                ..Default::default()
+            },
+            settings: Settings::default(),
+            ours: None,
+            home: None,
+            replace: false,
+        };
+        assert!(matches!(run(job(Some("https://example.com/new"))).unwrap(), Outcome::Kept(Existing::Current)));
+        assert!(!pack.join("Band - Song 1 (Album Version)").exists());
 
         // Another time, the list is checked against the mix before downloading.
         // Song 2 was never made, and a song known by its link may be renamed.

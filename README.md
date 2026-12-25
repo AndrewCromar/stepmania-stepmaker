@@ -97,6 +97,9 @@ Songs whose steps you edited, or that somebody else made, are only replaced if
 you pick them yourself. The old version is always kept as a backup: **Open
 backups** is in the same window. To undo, copy a folder back into the mix.
 
+The game keeps its own copy of each song's details, so Stepmaker clears that copy when
+it changes a song. If the game was open, restart it to see the new version.
+
 ## Command line
 
 The download also has `stepmaker`, which does the same without a window:

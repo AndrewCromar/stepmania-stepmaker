@@ -296,6 +296,12 @@ fn text(info: &Value, key: &str) -> String {
 fn tags_from(info: &Value) -> Tags {
     let mut tags = Tags { title: text(info, "track"), genre: text(info, "genre"), ..Default::default() };
     let artist = text(info, "artist");
+    // A long list is everyone who worked on the song, with the performer first.
+    let artist = if artist.matches(", ").count() > 2 {
+        artist.split(", ").next().unwrap_or_default().to_string()
+    } else {
+        artist
+    };
     let from_video = tags.title.is_empty();
     if from_video {
         tags.title = without_labels(&text(info, "title"));
@@ -311,6 +317,10 @@ fn tags_from(info: &Value) -> Tags {
     } else {
         let channel = [text(info, "channel"), text(info, "uploader")].into_iter().find(|c| !c.is_empty());
         tags.artist = channel.map(|c| c.trim_end_matches(" - Topic").to_string()).unwrap_or_default();
+        // YouTube's stand-in for when it has no page for the artist.
+        if tags.artist == "Release" {
+            tags.artist.clear();
+        }
     }
     tags
 }
@@ -362,6 +372,9 @@ mod tests {
             (json!({"title": "BAND - Song", "artist": "Band"}), "Band", "Song"),
             (json!({"title": "Song (feat. Someone)", "channel": "Band - Topic"}), "Band", "Song (feat. Someone)"),
             (json!({"title": "Song (Live", "uploader": "Band"}), "Band", "Song (Live"),
+            (json!({"track": "Song", "artist": "Band, A Writer, B Writer, C Writer"}), "Band", "Song"),
+            (json!({"track": "Song", "artist": "Band, Other Band"}), "Band, Other Band", "Song"),
+            (json!({"title": "Song", "channel": "Release - Topic"}), "", "Song"),
             (json!({"title": "[Official Video]", "track": null}), "", "[Official Video]"),
         ] {
             let tags = tags_from(&info);
