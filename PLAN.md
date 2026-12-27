@@ -14,7 +14,8 @@ is only released once it has been tried by hand.
 ## The easiest window
 
 There are three windows, each with a button to the next: **easy** (new), **simple** and **advanced**.
-Easy is what opens the first time. Anyone who used an earlier version stays where they were.
+Easy is what opens the first time, and after updating from a version without it. Anyone who had chosen
+advanced stays there.
 
 - Easy has a link box that also takes dropped files, one progress bar, where songs go with a Change
   button, and nothing else to decide.

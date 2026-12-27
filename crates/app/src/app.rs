@@ -110,8 +110,7 @@ impl App {
         let level = match (load("level"), load("advanced").as_deref()) {
             (Some(name), _) => LEVELS.iter().find(|l| l.1 == name).map_or(Level::Easy, |l| l.0),
             (None, Some("yes")) => Level::Advanced,
-            (None, Some(_)) => Level::Simple,
-            (None, None) => Level::Easy,
+            (None, _) => Level::Easy,
         };
         let place = if level == Level::Easy { Place::Sorted(songs_folder.clone()) } else { Place::Chosen };
         if level != Level::Easy || !songs_folder.as_os_str().is_empty() {
