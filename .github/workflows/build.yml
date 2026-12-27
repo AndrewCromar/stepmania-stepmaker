@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Release this as a test version
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -64,12 +69,13 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
@@ -78,7 +84,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes \
-            ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
+          else
+            tag=v$version
+            # Finished versions are only released by pushing their tag.
+            case $tag in *-*) ;; *) echo "$tag isn't a test version"; exit 1 ;; esac
+          fi
+          test=
+          case $tag in *-*) test=--prerelease ;; esac
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "$tag" --generate-notes $test
