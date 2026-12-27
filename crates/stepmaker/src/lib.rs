@@ -172,7 +172,11 @@ pub struct Made {
 
 /// Folder a song goes in, inside its pack.
 pub fn folder_name(tags: &Tags) -> String {
-    let name = if tags.artist.is_empty() { tags.title.clone() } else { format!("{} - {}", tags.artist, tags.title) };
+    file_name(&if tags.artist.is_empty() { tags.title.clone() } else { format!("{} - {}", tags.artist, tags.title) })
+}
+
+/// Any name as one that a folder can have on every system.
+pub fn file_name(name: &str) -> String {
     let clean: String =
         name.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
     let short: String = clean.trim_matches([' ', '.']).chars().take(80).collect();

@@ -101,8 +101,12 @@ mod tests {
 
     #[test]
     fn recognises_songs_from_a_listing() {
-        let track =
-            |title: &str, artist: &str| Track { url: String::new(), title: title.into(), artist: artist.into() };
+        let track = |title: &str, artist: &str| Track {
+            url: String::new(),
+            title: title.into(),
+            artist: artist.into(),
+            playlist: None,
+        };
         let same = [
             ("All the Small Things", "blink-182", "All The Small Things", "blink-182"),
             ("All the Small Things", "blink-182", "All the Small Things (HQ)", "Blink 182"),

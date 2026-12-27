@@ -548,7 +548,8 @@ fn run(job: Job) -> Result<Outcome> {
     let mut target = home.unwrap_or_else(|| job.pack.join(folder_name(&job.tags)));
     if let (Some(link), None, false) = (&job.tags.link, &job.ours, target.exists()) {
         // A playlist doesn't always name the artist. Now it's known, look again.
-        let track = Track { url: link.clone(), title: job.tags.title.clone(), artist: job.tags.artist.clone() };
+        let track =
+            Track { url: link.clone(), title: job.tags.title.clone(), artist: job.tags.artist.clone(), playlist: None };
         if let Some((folder, _)) = Shelf::new(&job.pack).find(&track) {
             target = folder.to_path_buf();
         }

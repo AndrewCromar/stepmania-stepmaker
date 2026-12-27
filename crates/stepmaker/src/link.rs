@@ -15,6 +15,8 @@ pub struct Track {
     pub url: String,
     pub title: String,
     pub artist: String,
+    /// The name of the playlist or album it's in, if the link was to one.
+    pub playlist: Option<String>,
 }
 
 /// Why yt-dlp couldn't get something.
@@ -153,13 +155,18 @@ impl Downloader {
     pub fn list(&self, link: &str) -> Result<Vec<Track>> {
         self.keep_fresh();
         let out = self.run(link, |c| {
-            c.args(["--flat-playlist", "--print", "%(.{webpage_url,url,title,track,artist,channel,uploader})j"]);
+            c.args([
+                "--flat-playlist",
+                "--print",
+                "%(.{webpage_url,url,title,track,artist,channel,uploader,playlist_title})j",
+            ]);
         })?;
         let tracks: Vec<Track> = json_lines(&out)
             .filter_map(|info| {
                 let url = [text(&info, "webpage_url"), text(&info, "url")].into_iter().find(|u| is_link(u))?;
                 let tags = tags_from(&info);
-                Some(Track { url, title: tags.title, artist: tags.artist })
+                let playlist = Some(playlist_name(&text(&info, "playlist_title"))).filter(|n| !n.is_empty());
+                Some(Track { url, title: tags.title, artist: tags.artist, playlist })
             })
             .collect();
         if tracks.is_empty() {
@@ -256,6 +263,11 @@ pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
 fn matches_sum(bytes: &[u8], sums: &str, file: &str) -> bool {
     let sum = fingerprint(bytes);
     sums.lines().any(|line| line.split_whitespace().eq([sum.as_str(), file]))
+}
+
+/// YouTube Music calls albums "Album - Name".
+fn playlist_name(title: &str) -> String {
+    title.strip_prefix("Album - ").unwrap_or(title).trim().to_string()
 }
 
 /// Is this a web link, rather than a file?
@@ -362,6 +374,13 @@ mod tests {
         for no in ["song.mp3", "/music/https", "https://", "--exec=x", "file:///etc/passwd", "https://a b"] {
             assert!(!is_link(no), "{no}");
         }
+    }
+
+    #[test]
+    fn names_playlists() {
+        assert_eq!(playlist_name("Pop Punk"), "Pop Punk");
+        assert_eq!(playlist_name("Album - Enema"), "Enema");
+        assert_eq!(playlist_name(" "), "");
     }
 
     #[test]
