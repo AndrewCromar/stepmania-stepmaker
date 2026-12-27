@@ -23,7 +23,8 @@ Download the newest version from [Releases](https://github.com/AndrewCromar/step
 | Linux | `linux.tar.gz` | Unpack it and run `./install.sh` |
 
 Stepmaker is then in your start menu or Applications, and offers new versions when
-they come out. It asks GitHub for them each time it opens. None of this needs an
+they come out. It asks GitHub for them each time it opens. **Versions…** in the advanced
+window lists them all, and can offer test versions too. None of this needs an
 administrator password on Windows or Linux.
 
 To use it without installing, get `windows.zip` or `linux.tar.gz`, unpack it and open
@@ -38,26 +39,31 @@ The programs aren't signed. If Windows warns you, choose **More info**, then
 
 ## Use
 
-1. Check the output folder at the top. It should be a folder inside the game's
-   `Songs` folder, and **its name is the group you'll see in the game**.
-   **Autodetect** looks for the game for you.
-2. Drop in songs, or folders of them. Steps get made right away.
-3. Restart the game.
+1. Paste a link to a song, album or playlist, or drop in songs or folders. You can do
+   something else: a notification says when it's all done.
+2. Restart the game.
+
+Stepmaker finds the game's `Songs` folder by itself. If it can't, choose the folder at the
+bottom. A playlist becomes a group in the game with the same name, and so does a folder. Single
+songs go in a group called `Unsorted`. If you close Stepmaker halfway, it carries on the next time.
+
+**More options** opens a window where you choose the folder songs go in yourself. It should be
+inside the game's `Songs` folder, and **its name is the group you'll see in the game**.
+**Advanced** there has every setting. It opens the way you left it.
 
 ### From a link
 
-Paste a link to a song or a playlist and press **Get**. Each song is downloaded,
-then made like any other.
+Each song is downloaded, then made like any other.
 
-- This uses [yt-dlp](https://github.com/yt-dlp/yt-dlp). If you don't have it, press
-  **Download yt-dlp** once and the app gets the official one and keeps it up to date.
+- This uses [yt-dlp](https://github.com/yt-dlp/yt-dlp). If you don't have it, the app gets
+  the official one and keeps it up to date.
   If you installed it yourself, update it when links stop working.
 - The video's picture becomes a banner and background that fit the game's wide layout.
 - Songs the mix already has are found by their link or name and aren't downloaded again,
   unless you choose to replace them.
 - A playlist link adds every song in it. A link to one song in a playlist adds only that song.
 - Sites sometimes refuse a download for no clear reason, so each song gets up to 10 tries.
-  To retry songs that still failed, paste the same link again.
+  To retry songs that still failed, press **Try again** or paste the same link again.
 - Live streams and anything over an hour are skipped.
 - Downloads are deleted when you close the app. The finished song keeps its own copy of the music.
 - Only use links to music you have permission to download.

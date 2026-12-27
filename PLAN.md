@@ -4,9 +4,9 @@ Each feature has an issue, which says how far it is. This file is the overview a
 
 | Feature | Issue | State |
 | --- | --- | --- |
-| A window that's just a link box and a progress bar | #5 | building |
-| Say when a long list is finished | #6 | planned |
-| Choose which versions to update to | #7 | planned |
+| A window that's just a link box and a progress bar | #5 | in testing |
+| Say when a long list is finished | #6 | in testing |
+| Choose which versions to update to | #7 | in testing |
 
 Work happens on the `next` branch. Test versions (`-alpha`) are released from there. A finished version
 is only released once it has been tried by hand.
@@ -35,7 +35,7 @@ isn't needed for anything. If the system can't show it, nothing happens.
 
 The check when the app opens stays. In the advanced window there's also a list of releases, a button to
 look again, and an option for test versions, which starts out on for people who already use one.
-Older versions are listed but not installed from there, as they may not understand newer settings.
+Older versions are in the list too, to go back when a test version turns out bad.
 
 ## Ideas, not planned
 

@@ -29,7 +29,7 @@ Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 Source: "dist\stepmania-stepmaker-windows\*"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Stepmaker"; Filename: "{app}\stepmania-stepmaker.exe"
+Name: "{autoprograms}\Stepmaker"; Filename: "{app}\stepmania-stepmaker.exe"; AppUserModelID: "AndrewCromar.Stepmaker"
 Name: "{autodesktop}\Stepmaker"; Filename: "{app}\stepmania-stepmaker.exe"; Tasks: desktopicon
 
 [Run]

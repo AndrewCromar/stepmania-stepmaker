@@ -1,18 +1,33 @@
 //! The window.
 
 use crate::news::News;
-use crate::queue::{Entry, Install, Queue, State, backups};
+use crate::notify::{self, Notifier, Watch};
+use crate::queue::{Entry, Install, Place, Queue, State, UNSORTED, backups};
 use eframe::egui::{self, Align, Button, Color32, Layout, RichText, TextEdit, TextureHandle, vec2};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use stepmaker::{EXTENSIONS, Existing, Settings, Speed, TRIES, Tempo, is_link, songs_in};
 
-const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
-const AMBER: Color32 = Color32::from_rgb(235, 180, 80);
-const RED: Color32 = Color32::from_rgb(240, 110, 110);
+pub const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
+pub const AMBER: Color32 = Color32::from_rgb(235, 180, 80);
+pub const RED: Color32 = Color32::from_rgb(240, 110, 110);
+
+/// How much there is to see and decide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// Just a link box and a progress bar.
+    Easy,
+    /// Songs are made in the chosen mix as soon as they're added.
+    Simple,
+    /// Every setting.
+    Advanced,
+}
+
+const LEVELS: [(Level, &str); 3] = [(Level::Easy, "easy"), (Level::Simple, "simple"), (Level::Advanced, "advanced")];
 
 /// What a file dialog came back with.
-enum Picked {
+pub enum Picked {
     Songs(Vec<PathBuf>),
     SongsFolder(PathBuf),
     Output(PathBuf),
@@ -46,27 +61,28 @@ enum Action {
 }
 
 pub struct App {
-    queue: Queue,
+    pub queue: Queue,
     /// What's typed in the link box.
-    link: String,
+    pub link: String,
     /// The game's Songs folder. Empty until it's known.
-    songs_folder: PathBuf,
+    pub songs_folder: PathBuf,
     /// Did looking for the game come up empty?
     not_found: bool,
     /// Pack folder inside it, which is the group name in the game.
     mix: String,
     /// Mixes already in the Songs folder.
     mixes: Vec<String>,
-    /// Show every setting instead of making songs as soon as they're added.
-    advanced: bool,
+    pub level: Level,
     selected: Option<usize>,
-    picked: Option<Receiver<Picked>>,
+    pub picked: Option<Receiver<Picked>>,
     cover: Option<(usize, Option<TextureHandle>)>,
     /// Leave new songs as long as they are.
     full_length: bool,
     /// The question about updating a mix, while it's open.
     update: Option<Update>,
     news: News,
+    watch: Watch,
+    notifier: Arc<Notifier>,
 }
 
 impl App {
@@ -80,30 +96,55 @@ impl App {
             }
         });
         let load = |key| cc.storage.and_then(|s| s.get_string(key)).filter(|v| !v.is_empty());
-        let songs_folder = load("songs folder").map_or_else(|| usual_songs_folder().unwrap_or_default(), PathBuf::from);
+        let songs_folder: PathBuf =
+            load("songs folder").map_or_else(|| usual_songs_folder().unwrap_or_default(), PathBuf::from);
         let mix = load("mix").unwrap_or_else(|| "My Songs".into());
         let ctx = cc.egui_ctx.clone();
-        let queue = Queue::new(move || ctx.request_repaint());
-        queue.add(songs);
-        App {
+        let mut news = News::new(load("test versions").map(|v| v == "yes"));
+        news.check(&cc.egui_ctx);
+        let mut queue = Queue::new(move || ctx.request_repaint());
+        if let Some(lines) = load("unfinished") {
+            queue.resume(&lines);
+        }
+        // Before there was an easy window, only "advanced" was saved.
+        let level = match (load("level"), load("advanced").as_deref()) {
+            (Some(name), _) => LEVELS.iter().find(|l| l.1 == name).map_or(Level::Easy, |l| l.0),
+            (None, Some("yes")) => Level::Advanced,
+            (None, Some(_)) => Level::Simple,
+            (None, None) => Level::Easy,
+        };
+        let place = if level == Level::Easy { Place::Sorted(songs_folder.clone()) } else { Place::Chosen };
+        if level != Level::Easy || !songs_folder.as_os_str().is_empty() {
+            queue.add(songs, place);
+        }
+        let mut app = App {
             queue,
             link: String::new(),
             mixes: list_mixes(&songs_folder),
             songs_folder,
             not_found: false,
             mix,
-            advanced: load("advanced").is_some_and(|v| v == "yes"),
+            level,
             selected: None,
             picked: None,
             cover: None,
             full_length: load("full length").is_some_and(|v| v == "yes"),
             update: None,
-            news: News::check(&cc.egui_ctx),
+            news,
+            watch: Watch::default(),
+            notifier: Arc::new(notify::show),
+        };
+        if app.level == Level::Easy && !app.has_folder() && !cfg!(test) {
+            app.detect(&cc.egui_ctx);
         }
+        app
     }
 
     /// Where songs go, if the mix has a usable name.
-    fn pack(&self) -> Option<PathBuf> {
+    pub fn pack(&self) -> Option<PathBuf> {
+        if self.level == Level::Easy {
+            return (!self.songs_folder.as_os_str().is_empty()).then(|| self.songs_folder.join(UNSORTED));
+        }
         let name = self.mix.trim();
         let usable = !name.is_empty()
             && !name.starts_with('.')
@@ -113,7 +154,7 @@ impl App {
     }
 
     /// Dialogs run on their own thread so the window keeps responding.
-    fn pick(&mut self, ctx: &egui::Context, dialog: impl FnOnce() -> Option<Picked> + Send + 'static) {
+    pub fn pick(&mut self, ctx: &egui::Context, dialog: impl FnOnce() -> Option<Picked> + Send + 'static) {
         let (send, receive) = channel();
         self.picked = Some(receive);
         let ctx = ctx.clone();
@@ -134,7 +175,7 @@ impl App {
         self.pick(ctx, || rfd::FileDialog::new().pick_folder().map(|f| Picked::Songs(vec![f])));
     }
 
-    fn take_news(&mut self, ctx: &egui::Context) {
+    fn take_news(&mut self) {
         let pack = self.pack();
         let mut new = self.queue.update(pack.as_deref());
         if self.cover.as_ref().is_some_and(|(shown, _)| new.contains(shown)) {
@@ -144,7 +185,7 @@ impl App {
             entry.settings.full_length = self.full_length;
         }
         new.retain(|id| !self.queue.finish_replacing(*id));
-        if !self.advanced
+        if self.level != Level::Advanced
             && let Some(pack) = pack
         {
             for id in new {
@@ -156,7 +197,7 @@ impl App {
         }
         if let Some(receive) = &self.picked {
             match receive.try_recv() {
-                Ok(Picked::Songs(paths)) => self.queue.add(paths),
+                Ok(Picked::Songs(paths)) => self.queue.add(paths, self.place()),
                 Ok(Picked::SongsFolder(folder)) => {
                     self.mixes = list_mixes(&folder);
                     self.songs_folder = folder;
@@ -181,21 +222,29 @@ impl App {
             self.picked = None;
             self.not_found = false;
         }
+    }
+
+    fn take_dropped(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        if !dropped.is_empty() {
-            self.queue.add(dropped);
+        if !dropped.is_empty() && (self.level != Level::Easy || self.has_folder()) {
+            self.make_way();
+            self.queue.add(dropped, self.place());
         }
     }
 
     fn detect_button(&mut self, ui: &mut egui::Ui) {
         let button = ui.add_enabled(self.picked.is_none(), Button::new("Autodetect"));
         if button.on_hover_text("Look for the game's Songs folder").clicked() {
-            self.pick(ui.ctx(), || Some(Picked::Detected(usual_songs_folder().or_else(search_for_game))));
+            self.detect(ui.ctx());
         }
     }
 
+    fn detect(&mut self, ctx: &egui::Context) {
+        self.pick(ctx, || Some(Picked::Detected(usual_songs_folder().or_else(search_for_game))));
+    }
+
     /// What to say when there's nowhere to put songs yet.
-    fn no_output(&self) -> &'static str {
+    pub fn no_output(&self) -> &'static str {
         if self.not_found {
             "Couldn't find the game. Choose its Songs folder yourself"
         } else if self.songs_folder.as_os_str().is_empty() {
@@ -240,7 +289,7 @@ impl App {
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if (get || entered) && !links.is_empty() {
             for link in links {
-                self.queue.add_link(&link);
+                self.queue.add_link(&link, self.place());
             }
             self.link.clear();
         }
@@ -268,7 +317,10 @@ impl App {
                 ui.label("Output");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Advanced").clicked() {
-                        self.advanced = true;
+                        self.level = Level::Advanced;
+                    }
+                    if ui.button("Easy").clicked() {
+                        self.level = Level::Easy;
                     }
                     if ui.add_enabled(self.picked.is_none(), Button::new("Change…")).clicked() {
                         let start = self.pack().filter(|p| p.is_dir()).unwrap_or(self.songs_folder.clone());
@@ -389,7 +441,7 @@ impl App {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Simple").clicked() {
-                    self.advanced = false;
+                    self.level = Level::Simple;
                 }
                 if ui.add_enabled(self.picked.is_none(), Button::new("Songs folder…")).clicked() {
                     let start = self.songs_folder.clone();
@@ -519,6 +571,14 @@ impl App {
         egui::Panel::bottom("actions").show(ui, |ui| {
             ui.add_space(6.0);
             self.bottom_bar(ui);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Version {}", stepmaker::update::current())).small().weak());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Versions…").on_hover_text("Updates, and what to be told about").clicked() {
+                        self.news.open = true;
+                    }
+                });
+            });
             ui.add_space(4.0);
         });
         if self.queue.entries.is_empty() {
@@ -775,15 +835,28 @@ fn song_buttons(ui: &mut egui::Ui, entry: &Entry, has_pack: bool) -> Option<Acti
 }
 
 impl eframe::App for App {
+    /// Also runs while the window is hidden, so the next songs don't wait for it.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.take_news();
+        self.keep_going();
+        if let Some(text) = self.watch.look(&mut self.queue)
+            && ctx.input(|i| i.viewport().focused) != Some(true)
+        {
+            (self.notifier)(&text);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.take_news(&ui.ctx().clone());
+        self.take_dropped(&ui.ctx().clone());
         let busy = self.queue.downloading() || self.queue.entries.iter().any(Entry::busy);
         self.news.show(ui, busy, stepmaker::update::installed());
-        if self.advanced {
-            self.everything(ui);
-            self.update_dialog(&ui.ctx().clone());
-        } else {
-            self.simple(ui);
+        match self.level {
+            Level::Easy => self.easy(ui),
+            Level::Simple => self.simple(ui),
+            Level::Advanced => {
+                self.everything(ui);
+                self.update_dialog(&ui.ctx().clone());
+            }
         }
         if ui.input(|i| !i.raw.hovered_files.is_empty()) {
             let area = ui.ctx().content_rect();
@@ -798,7 +871,12 @@ impl eframe::App for App {
         storage.set_string("songs folder", self.songs_folder.display().to_string());
         storage.set_string("mix", self.mix.clone());
         storage.set_string("full length", if self.full_length { "yes" } else { "no" }.into());
-        storage.set_string("advanced", if self.advanced { "yes" } else { "no" }.into());
+        let level = LEVELS.iter().find(|l| l.0 == self.level).map_or("", |l| l.1);
+        storage.set_string("level", level.into());
+        if let Some(tests) = self.news.tests {
+            storage.set_string("test versions", if tests { "yes" } else { "no" }.into());
+        }
+        storage.set_string("unfinished", self.queue.unfinished());
     }
 }
 
@@ -893,6 +971,7 @@ fn open(folder: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::news::Bar;
     use egui_kittest::{Harness, kittest::Queryable};
     use std::time::{Duration, Instant};
     use stepmaker::Audio;
@@ -905,6 +984,28 @@ mod tests {
             harness.step();
         }
         harness.run_steps(3);
+    }
+
+    fn simple(cc: &eframe::CreationContext) -> App {
+        App { level: Level::Simple, ..App::new(cc, vec![]) }
+    }
+
+    fn window(output: &Path) -> Harness<'static, App> {
+        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| simple(cc));
+        harness.state_mut().set_output(output.to_path_buf());
+        harness.run_steps(3);
+        harness
+    }
+
+    fn idle(app: &App) -> bool {
+        app.queue.entries.iter().all(|e| !e.busy())
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("stepmaker-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     /// Save what the window looks like when STEPMAKER_SHOTS names a folder.
@@ -933,16 +1034,16 @@ mod tests {
         write_song(&file);
         std::fs::write(dir.join("Some Band - Not Music.mp3"), "nope").unwrap();
 
-        let mut harness = Harness::builder().with_size(vec2(960.0, 640.0)).build_eframe(|cc| App::new(cc, vec![]));
+        let mut harness = Harness::builder().with_size(vec2(960.0, 640.0)).build_eframe(|cc| simple(cc));
         let songs = dir.join("Songs");
         harness.state_mut().songs_folder = songs.clone();
         harness.state_mut().mixes = list_mixes(&songs);
         harness.state_mut().mix = "Test Mix".into();
-        harness.state_mut().advanced = true;
+        harness.state_mut().level = Level::Advanced;
         harness.run_steps(3);
         shot(&mut harness, "empty");
 
-        harness.state_mut().queue.add(vec![file, dir.join("Some Band - Not Music.mp3")]);
+        harness.state_mut().queue.add(vec![file, dir.join("Some Band - Not Music.mp3")], Place::Chosen);
         wait(&mut harness, |app| app.queue.entries.len() == 2);
         shot(&mut harness, "added");
         harness.get_by_label("Double").click();
@@ -981,7 +1082,7 @@ mod tests {
         assert_eq!(find_game(&dir, 2), Some(dir.join("b/OutFox/Songs")));
         assert_eq!(find_game(&dir, 1), None);
 
-        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| App::new(cc, vec![]));
+        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| simple(cc));
         let send = |harness: &mut Harness<App>, found| {
             let (send, receive) = channel();
             send.send(Picked::Detected(found)).unwrap();
@@ -1004,28 +1105,171 @@ mod tests {
         assert!(!harness.state().not_found);
         harness.get_by_label("Autodetect");
         shot(&mut harness, "found");
-        harness.state_mut().advanced = true;
+        harness.state_mut().level = Level::Advanced;
         harness.run_steps(3);
         shot(&mut harness, "found-advanced");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn easy_window_does_everything() {
+        use crate::queue::tests::fake_downloader;
+        use std::sync::Mutex;
+        let dir = scratch("easy");
+        let songs = dir.join("Songs");
+        std::fs::create_dir_all(dir.join("Road Trip/more")).unwrap();
+        write_song(&dir.join("Road Trip/more/Band - Drive.ogg"));
+        write_song(&dir.join("Band - Alone.ogg"));
+        let mut harness = window(&songs.join("Chosen"));
+        let (ctx, said) = (harness.ctx.clone(), Arc::new(Mutex::new(Vec::new())));
+        let (downloader, sayings) = (fake_downloader(&dir), said.clone());
+        let app = harness.state_mut();
+        app.level = Level::Easy;
+        app.queue = Queue::with_downloader(downloader, move || ctx.request_repaint());
+        app.notifier = Arc::new(move |text| sayings.lock().unwrap().push(text.to_string()));
+        harness.run_steps(3);
+        shot(&mut harness, "easy-empty");
+        let finished = |app: &App| !app.queue.entries.is_empty() && idle(app);
+
+        // A playlist gets its own mix. One of its songs can't be had.
+        let link = "https://example.com/playlist";
+        harness.get_by_role(egui::accesskit::Role::TextInput).focus();
+        harness.event(egui::Event::Paste(link.into()));
+        harness.run_steps(2);
+        assert_eq!(harness.state().link, "", "a pasted link should start by itself");
+        shot(&mut harness, "easy-working");
+        wait(&mut harness, |app| app.queue.entries.len() == 3 && idle(app));
+        shot(&mut harness, "easy-failed");
+        assert!(songs.join("Pop_Punk/Band - Song 1").is_dir());
+        harness.get_by_label("2 songs ready, 1 song didn't work");
+        assert_eq!(*said.lock().unwrap(), ["2 songs ready, 1 song didn't work"]);
+        std::fs::write(dir.join("fixed"), "").unwrap();
+        harness.get_by_label("Try again").click();
+        harness.run_steps(2);
+        wait(&mut harness, |app| app.queue.entries.iter().all(|e| e.state == State::Done));
+        assert!(songs.join("Pop_Punk/Band - Song 2").is_dir());
+
+        // Once more, there's nothing new in it.
+        harness.state_mut().make_way();
+        harness.state_mut().queue.add_link(link, Place::Sorted(songs.clone()));
+        wait(&mut harness, |app| app.queue.entries.len() == 3 && idle(app));
+        harness.get_by_label("3 songs you already had");
+        assert_eq!(said.lock().unwrap().len(), 2, "nothing new was made");
+
+        // Folders are mixes too, and the rest is unsorted.
+        harness.state_mut().make_way();
+        let place = harness.state().place();
+        harness.state().queue.add(vec![dir.join("Road Trip"), dir.join("Band - Alone.ogg")], place);
+        wait(&mut harness, |app| app.queue.entries.len() == 2 && finished(app));
+        assert!(songs.join("Road Trip/Band - Drive").is_dir() && songs.join("Unsorted/Band - Alone").is_dir());
+        shot(&mut harness, "easy-done");
+        assert!(!songs.join("Chosen").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn easy_window_can_be_stopped() {
+        let dir = scratch("easy-stop");
+        for n in 0..12 {
+            write_song(&dir.join(format!("Band - {n}.ogg")));
+        }
+        let mut harness = Harness::builder().build_eframe(|cc| App::new(cc, vec![]));
+        assert!(harness.state().level == Level::Easy, "the easy window must be what opens first");
+        let said = Arc::new(std::sync::Mutex::new(0));
+        let count = said.clone();
+        harness.state_mut().notifier = Arc::new(move |_| *count.lock().unwrap() += 1);
+        harness.state_mut().set_output(dir.join("Songs/Chosen"));
+
+        // Songs that were left waiting elsewhere start here.
+        harness.state_mut().level = Level::Advanced;
+        harness.state().queue.add(vec![dir.clone()], Place::Chosen);
+        wait(&mut harness, |app| app.queue.entries.len() == 12);
+        assert!(harness.state().unfinished() && idle(harness.state()));
+        harness.state_mut().level = Level::Easy;
+        wait(&mut harness, |app| app.queue.entries.iter().any(|e| e.state == State::Done));
+        harness.get_by_label("Stop").click();
+        harness.run_steps(3);
+        assert!(!harness.state().unfinished());
+        // Only what was already being made gets finished.
+        std::thread::sleep(Duration::from_secs(2));
+        harness.run_steps(3);
+        assert!(std::fs::read_dir(dir.join("Songs/Unsorted")).unwrap().count() < 12);
+        assert_eq!(*said.lock().unwrap(), 0, "whoever stopped it knows");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn goes_on_where_it_stopped() {
+        use crate::queue::tests::fake_downloader;
+        let dir = scratch("resume");
+        let songs = dir.join("Songs");
+        write_song(&dir.join("Band - Alone.ogg"));
+        std::fs::write(dir.join("fixed"), "").unwrap();
+        // Without a window, nothing gets made.
+        let mut first = Queue::with_downloader(fake_downloader(&dir), || {});
+        first.add_link("https://example.com/playlist", Place::Sorted(songs.clone()));
+        first.add_link("https://example.com/other", Place::Sorted(songs.clone()));
+        let one = first.unfinished();
+        assert_eq!(one.lines().count(), 2, "{one}");
+        first.add(vec![dir.join("Band - Alone.ogg")], Place::Sorted(songs.clone()));
+        let start = Instant::now();
+        while first.entries.len() < 4 || first.downloading() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            first.update(None);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let lines = first.unfinished();
+        assert_eq!(lines.lines().count(), 4, "{lines}");
+        drop(first);
+        let mut harness = window(&songs.join("Chosen"));
+        harness.state_mut().level = Level::Easy;
+        let ctx = harness.ctx.clone();
+        harness.state_mut().queue = Queue::with_downloader(fake_downloader(&dir), move || ctx.request_repaint());
+        harness.state_mut().queue.resume(&lines);
+        wait(&mut harness, |app| app.queue.entries.len() == 4 && idle(app));
+        assert!(songs.join("Pop_Punk/Band - Song 3").is_dir() && songs.join("Unsorted/Band - Alone").is_dir());
+        assert_eq!(harness.state().queue.unfinished(), "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn offers_updates() {
-        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| App::new(cc, vec![]));
-        let newer = stepmaker::update::Newer {
-            version: "2.1.0".parse().unwrap(),
+        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| simple(cc));
+        let release = |version: &str| stepmaker::update::Release {
+            version: version.parse().unwrap(),
             page: "https://example.com".into(),
-            url: "https://example.invalid/setup".into(),
-            sha256: "00".into(),
+            url: String::new(),
+            sha256: String::new(),
         };
-        harness.state_mut().news = News::Offer(newer.clone());
-        harness.run_steps(3);
-        shot(&mut harness, "news");
-        harness.get_by_label("Version 2.1.0 is out");
+        let all = ["99.1.0-alpha.2", "99.0.0", "0.9.0", "0.1.0-alpha.1"].map(release).to_vec();
+        harness.state_mut().songs_folder = "/tmp/Songs".into();
+        for (level, name) in LEVELS {
+            let app = harness.state_mut();
+            app.level = level;
+            app.news.tests = Some(false);
+            app.news.take(Ok(all.clone()));
+            harness.run_steps(3);
+            harness.get_by_label("Version 99.0.0 is out");
+            shot(&mut harness, &format!("update-{name}"));
+        }
         // This test isn't an installed copy, so it can only point to the page.
         assert!(harness.query_by_label("Update").is_none());
-        harness.state_mut().news = News::Failed(newer, "no internet".into());
+
+        harness.get_by_label("Versions…").click();
+        harness.run_steps(3);
+        shot(&mut harness, "versions");
+        harness.get_by_label("Tell me about test versions too").click();
+        harness.run_steps(3);
+        harness.get_by_label("Version 99.1.0-alpha.2 is out");
+        assert_eq!(harness.state().news.tests, Some(true));
+        harness.state_mut().news.take(Err("no internet".into()));
+        harness.run_steps(3);
+        harness.get_by_label("Couldn't check: no internet");
+        harness.state_mut().news.open = false;
+
+        harness.state_mut().news.bar = Bar::Failed(release("99.0.0"), "no internet".into());
         harness.run_steps(3);
         harness.get_by_label("Couldn't update: no internet");
         harness.get_by_label("Later").click();
@@ -1038,7 +1282,7 @@ mod tests {
     fn paste_a_link() {
         let dir = std::env::temp_dir().join(format!("stepmaker-link-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| App::new(cc, vec![]));
+        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| simple(cc));
         let ctx = harness.ctx.clone();
         let downloader = crate::queue::tests::fake_downloader(&dir);
         harness.state_mut().queue = Queue::with_downloader(downloader, move || ctx.request_repaint());
@@ -1057,7 +1301,7 @@ mod tests {
         // What failed can be tried again from the advanced view.
         std::fs::write(dir.join("fixed"), "").unwrap();
         let failed = harness.state().queue.entries[1].id;
-        harness.state_mut().advanced = true;
+        harness.state_mut().level = Level::Advanced;
         harness.state_mut().selected = Some(failed);
         harness.run_steps(3);
         shot(&mut harness, "link-failed");
@@ -1077,13 +1321,13 @@ mod tests {
         }
         let pack = dir.join("Songs/Replaced");
         let start = || {
-            let mut harness = Harness::builder().with_size(vec2(860.0, 600.0)).build_eframe(|cc| App::new(cc, vec![]));
+            let mut harness = Harness::builder().with_size(vec2(860.0, 600.0)).build_eframe(|cc| simple(cc));
             harness.state_mut().set_output(pack.clone());
             harness
         };
         let idle = |app: &App| app.queue.entries.len() == 3 && app.queue.entries.iter().all(|e| !e.busy());
         let mut harness = start();
-        harness.state_mut().queue.add(vec![dir.clone()]);
+        harness.state_mut().queue.add(vec![dir.clone()], Place::Chosen);
         wait(&mut harness, idle);
 
         // Pretend one is from an earlier version, and another was edited.
@@ -1094,7 +1338,7 @@ mod tests {
         std::fs::write(sm("Two"), "#TITLE:Mine;").unwrap();
 
         let mut harness = start();
-        harness.state_mut().queue.add(vec![dir.clone()]);
+        harness.state_mut().queue.add(vec![dir.clone()], Place::Chosen);
         wait(&mut harness, idle);
         shot(&mut harness, "replace");
         harness.get_by_label("Replace 2 existing songs").click();
@@ -1105,7 +1349,7 @@ mod tests {
 
         std::fs::write(&marker, text.replace(env!("CARGO_PKG_VERSION"), "1.0.0")).unwrap();
         let mut harness = start();
-        harness.state_mut().advanced = true;
+        harness.state_mut().level = Level::Advanced;
         harness.run_steps(3);
         harness.get_by_label("Update mix…").click();
         harness.run_steps(5);
@@ -1127,12 +1371,11 @@ mod tests {
             write_song(&dir.join(format!("Some Band - {name}.ogg")));
         }
         std::fs::write(dir.join("Some Band - Not Music.mp3"), "nope").unwrap();
-        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| App::new(cc, vec![]));
-        assert!(!harness.state().advanced, "the simple view must be what opens first");
+        let mut harness = Harness::builder().with_size(vec2(720.0, 480.0)).build_eframe(|cc| simple(cc));
         harness.state_mut().set_output(dir.join("Songs/Party"));
         harness.run_steps(3);
         shot(&mut harness, "simple-empty");
-        harness.state_mut().queue.add(vec![dir.clone()]);
+        harness.state_mut().queue.add(vec![dir.clone()], Place::Chosen);
         wait(&mut harness, |app| app.queue.entries.len() == 3 && app.queue.entries.iter().all(|e| !e.busy()));
         shot(&mut harness, "simple-done");
         harness.get_by_label("All done");
@@ -1148,7 +1391,7 @@ mod tests {
         harness.get_by_label("Advanced").click();
         harness.run_steps(3);
         write_song(&dir.join("Three.ogg"));
-        harness.state_mut().queue.add(vec![dir.join("Three.ogg")]);
+        harness.state_mut().queue.add(vec![dir.join("Three.ogg")], Place::Chosen);
         wait(&mut harness, |app| app.queue.entries.len() == 4);
         assert_eq!(harness.state().queue.entries[3].state, State::Ready);
         harness.get_by_label("Simple").click();

@@ -10,14 +10,20 @@ use std::process::{Command, Stdio};
 
 const RELEASES: &str = "https://api.github.com/repos/AndrewCromar/stepmania-stepmaker/releases?per_page=30";
 
-/// A version newer than this one.
+/// A version that can be installed on this system.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Newer {
+pub struct Release {
     pub version: Version,
     /// The web page that describes it.
     pub page: String,
     pub url: String,
     pub sha256: String,
+}
+
+impl Release {
+    pub fn is_test(&self) -> bool {
+        !self.version.pre.is_empty()
+    }
 }
 
 /// The file that installs the app on this system.
@@ -29,29 +35,36 @@ fn package() -> &'static str {
     }
 }
 
-/// Look for a newer version.
-pub fn check() -> Result<Option<Newer>> {
-    let list = serde_json::from_slice(&download(RELEASES)?).context("reading the list of versions")?;
-    Ok(newest(&list, &Version::parse(env!("CARGO_PKG_VERSION"))?, package()))
+/// The version that's running.
+pub fn current() -> Version {
+    Version::parse(env!("CARGO_PKG_VERSION")).expect("cargo only takes proper versions")
 }
 
-/// Test versions are only offered to people who already use one.
-fn newest(list: &Value, current: &Version, package: &str) -> Option<Newer> {
+/// Look up all versions, newest first.
+pub fn releases() -> Result<Vec<Release>> {
+    let list = serde_json::from_slice(&download(RELEASES)?).context("reading the list of versions")?;
+    read(&list, package()).context("GitHub didn't send the list of versions")
+}
+
+fn read(list: &Value, package: &str) -> Option<Vec<Release>> {
     let releases = list.as_array()?.iter().filter(|r| r["draft"] != true);
-    let newer = releases.filter_map(|r| {
-        let version = Version::parse(r["tag_name"].as_str()?.strip_prefix('v')?).ok()?;
-        if version <= *current || (current.pre.is_empty() && !version.pre.is_empty()) {
-            return None;
-        }
+    let release = |r: &Value| {
         let file = r["assets"].as_array()?.iter().find(|a| a["name"] == package)?;
-        Some(Newer {
-            version,
+        Some(Release {
+            version: Version::parse(r["tag_name"].as_str()?.strip_prefix('v')?).ok()?,
             page: r["html_url"].as_str()?.into(),
             url: file["browser_download_url"].as_str()?.into(),
             sha256: file["digest"].as_str()?.strip_prefix("sha256:")?.into(),
         })
-    });
-    newer.max_by(|a, b| a.version.cmp(&b.version))
+    };
+    let mut all: Vec<Release> = releases.filter_map(release).collect();
+    all.sort_by(|a, b| b.version.cmp(&a.version));
+    Some(all)
+}
+
+/// The version to offer to someone who has `current`, out of `all`, newest first.
+pub fn newest<'a>(all: &'a [Release], current: &Version, tests: bool) -> Option<&'a Release> {
+    all.iter().find(|r| tests || !r.is_test()).filter(|r| r.version > *current)
 }
 
 /// Where the app is installed, or `None` if it's just running from some folder.
@@ -71,7 +84,7 @@ pub fn installed() -> Option<PathBuf> {
     }
 }
 
-impl Newer {
+impl Release {
     /// Download this version and install it over the one in `place`. Afterwards
     /// the app should close: the new version opens by itself.
     pub fn install(&self, place: &Path) -> Result<()> {
@@ -138,8 +151,8 @@ fn replace_app(new: &Path, place: &Path) -> Result<()> {
 }
 
 fn run(command: &mut Command) -> Result<()> {
-    hide_console(command);
     let name = command.get_program().to_string_lossy().into_owned();
+    hide_console(command);
     let out = command.stdin(Stdio::null()).output().with_context(|| format!("couldn't start {name}"))?;
     ensure!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(())
@@ -166,13 +179,28 @@ mod tests {
             release("nightly", "app"),
             hidden,
         ]);
-        let offer =
-            |current: &str| newest(&list, &Version::parse(current).unwrap(), "app").map(|n| n.version.to_string());
-        assert_eq!(offer("2.0.0-alpha.3.5").as_deref(), Some("2.0.0-alpha.3.10"));
-        assert_eq!(offer("2.0.0-alpha.3.10"), None);
-        assert_eq!(offer("0.9.0").as_deref(), Some("1.0.0"), "a stable version was offered a test version");
-        assert_eq!(offer("1.0.0"), None);
-        assert_eq!(newest(&json!({"message": "rate limit"}), &Version::new(1, 0, 0), "app"), None);
+        let all = read(&list, "app").unwrap();
+        let offer = |current: &str, tests| {
+            newest(&all, &Version::parse(current).unwrap(), tests).map(|n| n.version.to_string())
+        };
+        assert_eq!(offer("2.0.0-alpha.3.5", true).as_deref(), Some("2.0.0-alpha.3.10"));
+        assert_eq!(offer("2.0.0-alpha.3.10", true), None);
+        assert_eq!(offer("2.0.0-alpha.3.5", false), None, "went back to an older version");
+        assert_eq!(offer("0.9.0", false).as_deref(), Some("1.0.0"), "offered a test version to someone who didn't ask");
+        assert_eq!(offer("1.0.0", false), None);
+        assert_eq!(offer("1.0.0", true).as_deref(), Some("2.0.0-alpha.3.10"));
+        assert_eq!(read(&json!({"message": "rate limit"}), "app"), None);
+    }
+
+    /// Set STEPMAKER_PLACE to an installed app to put the newest released version over it, as the
+    /// Update button does.
+    #[test]
+    #[ignore = "changes an installed app"]
+    fn installs_a_release() {
+        let place = PathBuf::from(std::env::var("STEPMAKER_PLACE").expect("STEPMAKER_PLACE isn't set"));
+        let newest = releases().unwrap().remove(0);
+        newest.install(&place).unwrap();
+        std::fs::write(std::env::temp_dir().join("stepmaker-updated-to"), newest.version.to_string()).unwrap();
     }
 
     /// Set STEPMAKER_PACKAGE to a finished package to try installing it.

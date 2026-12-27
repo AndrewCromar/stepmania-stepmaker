@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod easy;
 mod news;
+mod notify;
 mod queue;
 
 fn main() -> eframe::Result {
