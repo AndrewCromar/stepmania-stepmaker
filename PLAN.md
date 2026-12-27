@@ -4,9 +4,9 @@ Each feature has an issue, which says how far it is. This file is the overview a
 
 | Feature | Issue | State |
 | --- | --- | --- |
-| A window that's just a link box and a progress bar | #5 | in testing |
-| Say when a long list is finished | #6 | in testing |
-| Choose which versions to update to | #7 | in testing |
+| A window that's just a link box and a progress bar | #5 | in v2.1.0-alpha.1, to be tried by hand |
+| Say when a long list is finished | #6 | in v2.1.0-alpha.1, to be tried by hand |
+| Choose which versions to update to | #7 | in v2.1.0-alpha.1, to be tried by hand |
 
 Work happens on the `next` branch. Test versions (`-alpha`) are released from there. A finished version
 is only released once it has been tried by hand.
