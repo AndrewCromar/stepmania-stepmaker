@@ -2,7 +2,10 @@
 
 use crate::dialogs::{Dialog, Question};
 use crate::library::{Have, Library};
-use crate::look::{AMBER, BAR, GREEN, RED, Row, SOFT_GREEN, TALL, WEAK, dress, green, open, red, songs, text_field};
+use crate::look::{
+    AMBER, BAR, GREEN, RED, Row, SOFT_GREEN, TALL, WEAK, dress, green, on_the_right, open, progress, red, songs,
+    text_field,
+};
 use crate::maker::{self, Defaults, Extra, NAME, Settings, Source};
 use crate::news::News;
 use crate::notify::{self, Notifier, Watch};
@@ -324,26 +327,22 @@ impl App {
         }
         let frame = egui::Frame::new().fill(BAR).inner_margin(egui::Margin::symmetric(16, 10));
         egui::Panel::bottom("bottom").frame(frame).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if extra {
-                    self.extra.bar(ui, held);
+            on_the_right(ui, |ui| {
+                if self.news.has_update() && ui.add(green("Update available")).clicked() {
+                    self.dialog = Some(Dialog::versions());
                 }
-                if working {
-                    let sum = self.queue.sum();
-                    ui.add(
-                        egui::ProgressBar::new(sum.done)
-                            .desired_width(210.0)
-                            .desired_height(8.0)
-                            .fill(Color32::from_rgb(74, 165, 108)),
-                    );
-                    ui.label(format!("{} of {}", sum.settled, sum.all));
-                    if ui.button("Stop").clicked() {
-                        self.queue.stop();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if extra {
+                        ui.scope(|ui| {
+                            if working {
+                                ui.set_max_width(ui.available_width() / 2.0);
+                            }
+                            self.extra.bar(ui, held);
+                        });
                     }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.news.has_update() && ui.add(green("Update available")).clicked() {
-                        self.dialog = Some(Dialog::versions());
+                    let sum = self.queue.sum();
+                    if working && progress(ui, sum.done, &format!("{} of {}", sum.settled, sum.all)) {
+                        self.queue.stop();
                     }
                 });
             });

@@ -88,6 +88,20 @@ pub fn popup(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::popup(&ctx.global_style()).fill(Color32::from_gray(38)).inner_margin(20.0)
 }
 
+/// A bar that takes all the room there is, how far it is, and a button. True if that's clicked.
+pub fn progress(ui: &mut egui::Ui, done: f32, text: &str) -> bool {
+    let (width, height) = (ui.available_width(), ui.spacing().interact_size.y);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(vec2(width, height), layout, |ui| {
+        let stop = ui.button("Stop").clicked();
+        ui.label(text);
+        let bar = egui::ProgressBar::new(done).desired_width(ui.available_width()).desired_height(8.0);
+        ui.add(bar.fill(Color32::from_rgb(74, 165, 108)));
+        stop
+    })
+    .inner
+}
+
 /// A line of buttons on the right, the last one first.
 pub fn on_the_right<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner).inner
