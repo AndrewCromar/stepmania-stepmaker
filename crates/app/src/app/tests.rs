@@ -582,6 +582,28 @@ fn settings_and_first_run() {
 }
 
 #[test]
+fn songs_are_in_order_of_their_titles() {
+    let dir = scratch("order");
+    for (folder, title) in [("A - z", "zebra"), ("B - b", "Banana"), ("C - a", "apple")] {
+        let song = dir.join("Songs/Mix").join(folder);
+        std::fs::create_dir_all(&song).unwrap();
+        std::fs::write(song.join("x.sm"), format!("#TITLE:{title};\n")).unwrap();
+        std::fs::write(song.join("notes.mid"), "notes").unwrap();
+        std::fs::write(song.join("song.ini"), format!("[song]\nname = {title}\n")).unwrap();
+    }
+    let mut harness = window_with(&dir, Downloader::with_program("/none".into()));
+    let mix = dir.join("Songs/Mix");
+    wait(&mut harness, has(&mix, 3));
+    let titles = |lines: Vec<Line>| lines.into_iter().map(|l| l.title).collect::<Vec<_>>();
+    assert_eq!(titles(harness.state().lines_of_mix(&mix)), ["apple", "Banana", "zebra"]);
+    let item = |name: &str| Item { mix: "Mix".into(), name: name.into(), path: name.into(), version: "1".into() };
+    let mut listing = Listing::pretend("a/b", &mix.join("A - z"), "none");
+    listing.items = ["A - Zoo", "B - ape"].map(item).to_vec();
+    assert_eq!(titles(harness.state().lines_of_repo(&listing, "Mix")), ["ape", "Zoo"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn names_for_mixes() {
     for good in ["Pop Punk", "90's & more", "Café"] {
         assert!(is_name(good), "{good}");

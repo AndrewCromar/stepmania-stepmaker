@@ -437,6 +437,7 @@ impl App {
             let artist = tags.artist.clone();
             lines.push(Line { pick: Pick::Entry(entry.id), title, artist, status, color, name_color: None });
         }
+        let unfinished = lines.len();
         for song in songs {
             let entry = about.get(song.folder.as_path()).filter(|e| e.unfinished() || e.failed());
             let (status, color) = entry.map_or((String::new(), WEAK), |e| status(e));
@@ -444,6 +445,7 @@ impl App {
             let (pick, artist) = (Pick::Song(song.folder.clone()), song.artist.clone());
             lines.push(Line { pick, title, artist, status, color, name_color: None });
         }
+        lines[unfinished..].sort_by_cached_key(by_title);
         lines
     }
 
@@ -466,7 +468,9 @@ impl App {
             let (title, artist) = (title.into(), artist.into());
             Line { pick: Pick::Item(item.path.clone()), title, artist, status, color, name_color }
         };
-        listing.items.iter().filter(|i| i.mix == mix).map(line).collect()
+        let mut lines: Vec<Line> = listing.items.iter().filter(|i| i.mix == mix).map(line).collect();
+        lines.sort_by_cached_key(by_title);
+        lines
     }
 
     fn middle(&mut self, ui: &mut egui::Ui) {
@@ -1069,6 +1073,11 @@ fn status(entry: &Entry) -> (String, Color32) {
         State::Failed(_) if entry.needs_music() => ("needs music".into(), AMBER),
         State::Failed(_) => ("failed".into(), RED),
     }
+}
+
+/// What songs are sorted by.
+fn by_title(line: &Line) -> (String, String) {
+    (line.title.to_lowercase(), line.artist.to_lowercase())
 }
 
 /// Put a folder in the system's trash.
