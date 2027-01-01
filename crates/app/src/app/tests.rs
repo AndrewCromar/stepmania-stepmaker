@@ -214,10 +214,12 @@ fn a_mix_from_start_to_end() {
     assert_eq!(marked(&song), made, "it was made again for its name");
     assert!(harness.query_all_by_label("Better Name").count() >= 2);
     assert!(harness.query_by_label("Save").is_none());
+    let settings = || maker::reopen(&song).unwrap().1;
+    let before = settings();
     remade(&mut harness, &song);
     click(&mut harness, "Regenerate");
     wait(&mut harness, |app| has(&mix, 4)(app) && app.queue.entries.iter().any(|e| e.state == State::Done));
-    assert_ne!(marked(&song), made);
+    assert_ne!(settings(), before);
     assert_eq!(harness.state().library.song(&song).unwrap().title, "Better Name");
 
     // Several at once.
