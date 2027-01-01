@@ -1351,7 +1351,6 @@ mod tests {
         assert!(harness.query_by_label("Later").is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn share_a_mix_and_add_it_again() {
         let dir = scratch("share");
@@ -1434,6 +1433,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn paste_a_link() {
         let dir = std::env::temp_dir().join(format!("stepmaker-link-{}", std::process::id()));
