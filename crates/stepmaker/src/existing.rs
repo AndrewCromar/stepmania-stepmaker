@@ -8,15 +8,18 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The first version that makes the same steps as this one. Raise it when songs come out different,
+/// because anything from before counts as old.
+const SAME_SINCE: &str = "2.0.0";
 /// Notes we leave in each song folder.
 const MARKER: &str = "stepmaker.json";
 
 /// What sort of song a folder holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Existing {
-    /// Made by this very version, and not changed since.
+    /// This version would make the same, and it wasn't changed since.
     Current,
-    /// Made by an earlier version, and not changed since as far as we can tell.
+    /// Made by a version with other steps, and not changed since as far as we can tell.
     Older,
     /// We made it, but its steps were edited afterwards.
     Edited,
@@ -31,6 +34,12 @@ impl Existing {
     pub fn is_replaceable(self) -> bool {
         matches!(self, Existing::Current | Existing::Older)
     }
+}
+
+/// Would this version make the same as that one?
+fn is_same(version: &str) -> bool {
+    let read = |v| semver::Version::parse(v).ok();
+    version == VERSION || read(version).is_some_and(|v| Some(v) >= read(SAME_SINCE))
 }
 
 /// Look at a song folder. `None` if there's no finished song in it.
@@ -57,7 +66,7 @@ pub fn existing_song(folder: &Path) -> Option<Existing> {
     Some(match made_by {
         _ if changed => Existing::Edited,
         _ if marker.as_ref().is_some_and(|m| m["shared"] == true) => Existing::Shared,
-        Some(VERSION) => Existing::Current,
+        Some(version) if is_same(version) => Existing::Current,
         _ => Existing::Older,
     })
 }
@@ -277,6 +286,12 @@ pub(crate) fn field(sm: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_old_when_it_would_come_out_different() {
+        assert!([VERSION, "2.0.0"].into_iter().all(is_same));
+        assert!(!["1.9.0", "?"].into_iter().any(is_same));
+    }
 
     #[test]
     fn tells_songs_apart() {
