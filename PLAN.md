@@ -25,6 +25,8 @@ One window instead of the easy, simple and advanced ones: **mixes | songs | opti
 - A new name or timing is just saved. Anything else about the steps means making the song again.
 - Deleting goes to the system's trash. Steps somebody changed by hand are only replaced after asking, and kept as a backup.
 - What wasn't finished is saved and carries on the next time.
+- Songs that weren't made with Stepmaker can only be looked at, and a mix with any of those can't be renamed or
+  deleted. New songs can still be added next to them.
 
 ## Repos
 

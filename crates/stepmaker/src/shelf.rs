@@ -1,6 +1,6 @@
 //! Recognising songs a mix already has, before downloading them.
 
-use crate::existing::{Existing, field, marker, songs_in};
+use crate::existing::{Existing, about, field, marker, songs_in};
 use crate::link::Track;
 use crate::{Tags, folder_name, main_artist};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ pub struct Shelved {
 impl Shelf {
     pub fn new(pack: &Path) -> Shelf {
         let read = |(folder, existing): (PathBuf, Existing)| {
-            let sm = std::fs::read(folder.join("song.sm")).unwrap_or_default();
+            let sm = about(&folder).and_then(|f| std::fs::read(f).ok()).unwrap_or_default();
             let sm = String::from_utf8_lossy(&sm);
             let get = |key| field(&sm, key).unwrap_or_default();
             let marker = marker(&folder).unwrap_or_default();
@@ -127,6 +127,26 @@ fn plain(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_what_others_made() {
+        let mix = tempfile::tempdir().unwrap();
+        let files = [
+            ("a/Old.dwi", "#TITLE:Oldest;\n#ARTIST:Band;"),
+            ("b/x.SM", "#TITLE:Old;\n#ARTIST:Band;"),
+            ("c/x.ssc", "#VERSION:0.83;\n#TITLE:New;\n#ARTIST:Band;"),
+            ("d/notes.txt", "#TITLE:Nothing;"),
+        ];
+        for (file, text) in files {
+            let file = mix.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let shelf = Shelf::new(mix.path());
+        let titles: Vec<_> = shelf.songs().iter().map(|s| (s.title.as_str(), s.artist.as_str())).collect();
+        assert_eq!(titles, [("Oldest", "Band"), ("Old", "Band"), ("New", "Band")]);
+        assert!(shelf.songs().iter().all(|s| s.existing == Existing::NotOurs));
+    }
 
     #[test]
     fn recognises_songs_from_a_listing() {

@@ -1,7 +1,7 @@
 //! The window: mixes, the songs in one, and what can be done with them.
 
 use crate::dialogs::{Dialog, Question};
-use crate::library::{Have, Library};
+use crate::library::{Have, Library, only_ours};
 use crate::look::{
     AMBER, BAR, GREEN, RED, Row, SOFT_GREEN, TALL, WEAK, dress, green, on_the_right, open, progress, red, songs,
     text_field,
@@ -437,11 +437,9 @@ impl App {
             let artist = tags.artist.clone();
             lines.push(Line { pick: Pick::Entry(entry.id), title, artist, status, color, name_color: None });
         }
-        let old =
-            |s: &Shelved| if s.existing == Existing::Older { ("old".into(), WEAK) } else { ("done".into(), GREEN) };
         for song in songs {
             let entry = about.get(song.folder.as_path()).filter(|e| e.unfinished() || e.failed());
-            let (status, color) = entry.map_or_else(|| old(song), |e| status(e));
+            let (status, color) = entry.map_or((String::new(), WEAK), |e| status(e));
             let title = if song.title.is_empty() { name_of(&song.folder) } else { song.title.clone() };
             let (pick, artist) = (Pick::Song(song.folder.clone()), song.artist.clone());
             lines.push(Line { pick, title, artist, status, color, name_color: None });
@@ -603,7 +601,8 @@ impl App {
         let name = name_of(mix);
         ui.heading(&name);
         let busy = self.queue.busy_in(mix);
-        if mix.is_dir() && name != NEW_MIX {
+        let ours = self.library.mix(mix).is_none_or(|m| m.ours);
+        if ours && mix.is_dir() && name != NEW_MIX {
             if self.naming.as_ref().is_none_or(|n| n.0 != mix) {
                 self.naming = Some((mix.to_path_buf(), name.clone()));
             }
@@ -636,7 +635,7 @@ impl App {
             }
             self.extra.mix(ui, mix);
         });
-        if mix.is_dir() {
+        if ours && mix.is_dir() {
             ui.separator();
             if ui.add_enabled(!busy, red("Delete mix")).clicked() {
                 self.dialog = Some(Dialog::Ask(Question::DeleteMix(mix.to_path_buf())));
@@ -649,7 +648,7 @@ impl App {
         let to = self.songs_folder.join(name);
         let old = name_of(mix);
         let taken = to.exists() && old.to_lowercase() != name.to_lowercase();
-        if name == old || !is_name(name) || taken || self.queue.busy_in(mix) {
+        if name == old || !is_name(name) || taken || self.queue.busy_in(mix) || !only_ours(mix) {
             return;
         }
         if std::fs::rename(mix, &to).is_ok() {
@@ -679,10 +678,6 @@ impl App {
         if song.existing == Existing::NotOurs {
             if ui.button("Open folder").clicked() {
                 open(folder);
-            }
-            ui.separator();
-            if ui.add(red("Delete")).clicked() {
-                self.ask_to_delete();
             }
             return;
         }
@@ -825,9 +820,11 @@ impl App {
                 self.share(ui.ctx(), ours.clone(), true);
             }
         });
-        ui.separator();
-        if ui.add(red("Delete")).clicked() {
-            self.ask_to_delete();
+        if !ours.is_empty() || !entries.is_empty() {
+            ui.separator();
+            if ui.add(red("Delete")).clicked() {
+                self.ask_to_delete();
+            }
         }
     }
 
@@ -842,7 +839,7 @@ impl App {
     fn ask_to_delete(&mut self) {
         // Nothing is lost with ones that aren't there yet.
         let busy = |f: &PathBuf| self.queue.entries.iter().any(|e| e.unfinished() && e.folder() == Some(f));
-        let folders: Vec<PathBuf> = self.picked_folders().into_iter().filter(|f| !busy(f)).collect();
+        let folders: Vec<PathBuf> = self.picked_folders().into_iter().filter(|f| !busy(f) && only_ours(f)).collect();
         for pick in std::mem::take(&mut self.picked) {
             match pick {
                 Pick::Entry(id) => self.queue.forget(id),
@@ -1066,7 +1063,7 @@ fn status(entry: &Entry) -> (String, Color32) {
         State::Working(what, _) => (what.clone(), AMBER),
         State::Done | State::AlreadyThere => match entry.folder().and_then(Path::parent) {
             Some(place) if place != entry.mix => (format!("in {}", name_of(place)), GREEN),
-            _ => ("done".into(), GREEN),
+            _ => (String::new(), WEAK),
         },
         State::Stopped => ("stopped".into(), WEAK),
         State::Failed(_) if entry.needs_music() => ("needs music".into(), AMBER),
@@ -1078,6 +1075,9 @@ fn status(entry: &Entry) -> (String, Color32) {
 fn throw_away(folder: &Path) -> Result<(), String> {
     if !folder.exists() {
         return Ok(());
+    }
+    if !only_ours(folder) {
+        return Err(format!("{} has songs that weren't made here, so it was left alone.", folder.display()));
     }
     if cfg!(test) {
         return std::fs::remove_dir_all(folder).map_err(|e| e.to_string());

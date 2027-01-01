@@ -49,7 +49,8 @@ Stepmaker finds the game's `Songs` folder by itself. If it can't, it asks for it
 
 Click a song to change what it's called, regenerate it, share it or delete it. Hold Ctrl or Shift to pick
 several. With no song picked, the right side is about the whole mix: that's where you rename it, or make the
-songs of earlier versions again. What you delete goes to the trash. If you close Stepmaker halfway, it carries on
+songs of earlier versions again. What you delete goes to the trash. Songs that weren't
+made with Stepmaker are only shown, never changed. If you close Stepmaker halfway, it carries on
 the next time.
 
 ## Songs from a repo

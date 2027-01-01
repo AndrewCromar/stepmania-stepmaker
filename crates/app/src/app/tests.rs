@@ -463,6 +463,44 @@ fn what_was_made_by_hand_is_kept() {
 }
 
 #[test]
+fn songs_made_elsewhere_are_only_looked_at() {
+    let dir = scratch("elsewhere");
+    write_song(&dir.join("Band - Mine.ogg"), 5);
+    let theirs = dir.join("Songs/Classics/Folder");
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::write(theirs.join("x.sm"), "#TITLE:Classic;\n#ARTIST:Old Band;\n#CREDIT:Somebody;\n").unwrap();
+    std::fs::write(theirs.join("notes.mid"), "notes").unwrap();
+    std::fs::write(theirs.join("song.ini"), "[song]\nname = Classic\nartist = Old Band\n").unwrap();
+    let mut harness = window_with(&dir, Downloader::with_program("/none".into()));
+    let mix = dir.join("Songs/Classics");
+    wait(&mut harness, has(&mix, 1));
+    click(&mut harness, "Classics");
+    for label in ["Delete mix", "Name", "Share…"] {
+        assert!(harness.query_by_label(label).is_none(), "{label}");
+    }
+    shot(&mut harness, "13-elsewhere");
+    click(&mut harness, "Classic");
+    harness.get_by_label("Open folder");
+    for label in ["Delete", "Regenerate", "Title", "done", "old"] {
+        assert!(harness.query_by_label(label).is_none(), "{label}");
+    }
+    harness.key_press(egui::Key::Delete);
+    harness.run_steps(3);
+    assert!(harness.state().dialog.is_none());
+
+    // Not even together with one of our own, and not by any other way.
+    harness.state_mut().add(&mix, "", vec![dir.join("Band - Mine.ogg")]);
+    wait(&mut harness, has(&mix, 2));
+    wait(&mut harness, idle);
+    assert!(!only_ours(&mix) && only_ours(&mix.join("Band - Mine")));
+    harness.state_mut().delete(vec![mix.clone()]);
+    harness.state_mut().delete(vec![theirs.clone()]);
+    harness.state_mut().delete(vec![mix.join("Band - Mine")]);
+    assert!(theirs.join("x.sm").is_file() && !mix.join("Band - Mine").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn can_be_stopped_and_goes_on_later() {
     let dir = scratch("stop");
     (0..12).for_each(|n| write_song(&dir.join(format!("Band - {n}.ogg")), n));

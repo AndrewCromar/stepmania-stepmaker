@@ -44,14 +44,9 @@ fn is_same(version: &str) -> bool {
 
 /// Look at a song folder. `None` if there's no finished song in it.
 pub fn existing_song(folder: &Path) -> Option<Existing> {
-    let charts: Vec<PathBuf> = std::fs::read_dir(folder)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sm") || e.eq_ignore_ascii_case("ssc")))
-        .collect();
+    let charts = charts(folder, &["sm", "ssc"]);
     if charts.is_empty() {
-        return None;
+        return (!self::charts(folder, &["dwi"]).is_empty()).then_some(Existing::NotOurs);
     }
     let Ok(sm) = std::fs::read(folder.join("song.sm")) else { return Some(Existing::NotOurs) };
     let marker = marker(folder);
@@ -69,6 +64,24 @@ pub fn existing_song(folder: &Path) -> Option<Existing> {
         Some(version) if is_same(version) => Existing::Current,
         _ => Existing::Older,
     })
+}
+
+/// The files with steps in a song folder, of these kinds.
+fn charts(folder: &Path, kinds: &[&str]) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
+    let is = |p: &PathBuf| p.extension().is_some_and(|e| kinds.iter().any(|k| e.eq_ignore_ascii_case(k)));
+    let mut charts: Vec<PathBuf> = files.filter(is).collect();
+    charts.sort();
+    charts
+}
+
+/// The file that says what a song is called, whoever made it.
+pub(crate) fn about(folder: &Path) -> Option<PathBuf> {
+    let ours = folder.join("song.sm");
+    if ours.is_file() {
+        return Some(ours);
+    }
+    ["ssc", "sm", "dwi"].iter().find_map(|kind| charts(folder, &[kind]).into_iter().next())
 }
 
 /// The finished songs in a pack.

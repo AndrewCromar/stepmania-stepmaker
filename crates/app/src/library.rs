@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use stepmaker::key;
 use stepmaker::repo::{Item, Listing};
-use stepmaker::{Shelf, Shelved, existing_song};
+use stepmaker::{Existing, Shelf, Shelved, existing_song};
 
 pub struct Mix {
     pub folder: PathBuf,
     pub name: String,
     pub songs: Vec<Shelved>,
+    /// Is everything in it made here?
+    pub ours: bool,
 }
 
 /// Looked through in the background, as a big one takes a moment.
@@ -139,6 +141,21 @@ impl Library {
     }
 }
 
+/// Is this a song that was made here, or a mix of only those? Anything else is somebody's
+/// collection, which is only ever looked at.
+pub fn only_ours(folder: &Path) -> bool {
+    if let Some(kind) = existing_song(folder) {
+        return kind != Existing::NotOurs;
+    }
+    let Ok(inside) = std::fs::read_dir(folder) else { return false };
+    let folders = inside.flatten().map(|e| e.path()).filter(|p| p.is_dir());
+    folders.into_iter().all(|f| match existing_song(&f) {
+        Some(kind) => kind != Existing::NotOurs,
+        // Something that isn't known to be a song may be one all the same.
+        None => std::fs::read_dir(&f).is_ok_and(|mut files| files.next().is_none()),
+    })
+}
+
 fn look(folder: &Path) -> Option<Mix> {
     let name = folder.file_name()?.to_str().filter(|n| !n.starts_with('.'))?.to_string();
     // A song that isn't in any mix.
@@ -146,7 +163,7 @@ fn look(folder: &Path) -> Option<Mix> {
         return None;
     }
     let songs = Shelf::new(folder).songs().to_vec();
-    Some(Mix { folder: folder.to_path_buf(), name, songs })
+    Some(Mix { folder: folder.to_path_buf(), name, songs, ours: only_ours(folder) })
 }
 
 fn mixes_in(songs: &Path) -> Vec<Mix> {
