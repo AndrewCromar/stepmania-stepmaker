@@ -20,6 +20,9 @@ mod dsp;
 mod existing;
 mod lead;
 mod link;
+pub mod music;
+pub mod pack;
+pub mod print;
 mod rng;
 pub mod sm;
 mod tempo;
@@ -220,6 +223,20 @@ fn make_audio(source: &Path, audio: Audio, to: &Path, settings: &Settings) -> Re
     Ok((song?, audio, None))
 }
 
+/// Write a song's pictures. Gives the names of its banner and background.
+pub(crate) fn write_art(folder: &Path, tags: &Tags) -> Result<Option<(String, String)>> {
+    let Some((bytes, ext)) = &tags.cover else { return Ok(None) };
+    let cover = format!("cover.{ext}");
+    existing::write(&folder.join(&cover), bytes)?;
+    if let Some(Ok((banner, background))) = tags.wide_art.then(|| art::banner_and_background(bytes)) {
+        let names = ("banner.jpg".to_string(), "background.jpg".to_string());
+        existing::write(&folder.join(&names.0), &banner)?;
+        existing::write(&folder.join(&names.1), &background)?;
+        return Ok(Some(names));
+    }
+    Ok(Some((cover.clone(), cover)))
+}
+
 /// Make a song in exactly this folder. Without a cover, art already there is kept.
 pub fn make_song_in(source: &Path, folder: &Path, tags: &Tags, settings: &Settings) -> Result<Made> {
     let audio = Audio::open(source)?;
@@ -243,15 +260,8 @@ pub fn make_song_in(source: &Path, folder: &Path, tags: &Tags, settings: &Settin
         sample_start: song.highlight(),
         ..Default::default()
     };
-    if let Some((bytes, ext)) = &tags.cover {
-        let cover = format!("cover.{ext}");
-        existing::write(&folder.join(&cover), bytes)?;
-        (header.banner, header.background) = (cover.clone(), cover);
-        if let Some(Ok((banner, background))) = tags.wide_art.then(|| art::banner_and_background(bytes)) {
-            (header.banner, header.background) = ("banner.jpg".into(), "background.jpg".into());
-            existing::write(&folder.join(&header.banner), &banner)?;
-            existing::write(&folder.join(&header.background), &background)?;
-        }
+    if let Some(art) = write_art(folder, tags)? {
+        (header.banner, header.background) = art;
     } else if let Ok(old) = std::fs::read_to_string(folder.join("song.sm")) {
         let keep = |key| existing::field(&old, key).filter(|f| !f.is_empty() && folder.join(f).is_file());
         header.banner = keep("BANNER").unwrap_or_default();

@@ -1,19 +1,22 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use stepmaker::music::Music;
+use stepmaker::pack::{EXTENSION, Found, Pack, Song};
 use stepmaker::{
     Audio, Cut, Downloader, Settings, Shelf, Speed, TRIES, Tags, Tempo, Track, back_up, backup_folder, existing_song,
-    folder_name, is_audio, is_link, make_song_in, may_pass, pause_after,
+    folder_name, is_audio, is_link, make_song_in, may_pass, pause_after, songs_in,
 };
 
 /// Turn audio files into StepMania / Project OutFox songs.
 #[derive(Parser)]
 #[command(name = "stepmaker", version)]
 struct Args {
-    /// Audio files, folders of them, or links to songs and playlists (needs yt-dlp)
+    /// Audio files, folders of them, links to songs and playlists (needs yt-dlp), or packs
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
     /// Pack folder; its name is the group shown in the game
@@ -49,6 +52,12 @@ struct Args {
     /// Also write an audio file with a tick on each Hard step
     #[arg(long)]
     preview: bool,
+    /// Save the finished songs in these folders as one pack to share, without their music
+    #[arg(long, value_name = "FILE")]
+    share: Option<PathBuf>,
+    /// Files or folders with your music, to find a pack's songs in instead of downloading them
+    #[arg(long)]
+    music: Vec<PathBuf>,
     /// Replace songs already made, keeping a backup of the old version
     #[arg(long)]
     force: bool,
@@ -77,6 +86,17 @@ struct Downloads {
 }
 
 fn run(args: &Args) -> Result<bool> {
+    if let Some(file) = &args.share {
+        return share(&args.inputs, file);
+    }
+    let packs: Vec<&PathBuf> = args.inputs.iter().filter(|i| Pack::is_pack(i)).collect();
+    if !packs.is_empty() {
+        if packs.len() < args.inputs.len() {
+            bail!("packs can't be added together with other songs");
+        }
+        let results = packs.into_iter().map(|p| add_pack(p, args)).collect::<Result<Vec<_>>>()?;
+        return Ok(results.into_iter().all(|fine| fine));
+    }
     let downloads = Downloads { downloader: Downloader::new(), folder: Mutex::new(tempfile::tempdir()?) };
     let mut files = vec![];
     let mut tracks = vec![];
@@ -122,6 +142,71 @@ fn run(args: &Args) -> Result<bool> {
         }
     });
     Ok(!failed.into_inner())
+}
+
+/// Save finished songs as one file. Folders can be songs or whole mixes.
+fn share(folders: &[PathBuf], file: &Path) -> Result<bool> {
+    let mut songs = Vec::new();
+    for folder in folders {
+        if existing_song(folder).is_some() {
+            songs.push(folder.clone());
+        } else {
+            songs.extend(songs_in(folder).into_iter().map(|s| s.0));
+        }
+    }
+    // One mix keeps its name.
+    let mixes: BTreeSet<_> =
+        songs.iter().filter_map(|s| std::path::absolute(s).ok()?.parent()?.file_name().map(|n| n.to_owned())).collect();
+    let mix = mixes.first().filter(|_| mixes.len() == 1).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut fine = true;
+    let mut pack = Pack { mix, songs: Vec::new() };
+    for folder in &songs {
+        match Song::of(folder) {
+            Ok(song) => pack.songs.push(song),
+            Err(why) => {
+                fine = false;
+                println!("FAIL  {}: {why:#}", folder.file_name().unwrap_or_default().to_string_lossy());
+            }
+        }
+    }
+    if pack.songs.is_empty() {
+        bail!("there are no songs to share here");
+    }
+    let file = file.with_extension(EXTENSION);
+    pack.save(&file)?;
+    println!("ok    {} songs in {}", pack.songs.len(), file.display());
+    Ok(fine)
+}
+
+/// Add a pack's songs to its mix in the output folder.
+fn add_pack(file: &Path, args: &Args) -> Result<bool> {
+    let pack = Pack::open(file)?;
+    let mix = pack.folder(&args.out);
+    let music = Music::new(&args.music);
+    let (downloader, folder) = (Downloader::new(), tempfile::tempdir()?);
+    let mut fine = true;
+    for song in &pack.songs {
+        let name = song.folder_name();
+        let result = song.add_from(&music, &mix).and_then(|found| {
+            let Some(link) = song.link.as_ref().filter(|_| args.music.is_empty() && found == Found::Nothing) else {
+                return Ok(found);
+            };
+            let (file, tags) = patiently(|| downloader.fetch(link, folder.path()))?;
+            song.put_together(&file, &tags, &mix.join(&name)).map(|()| Found::Added)
+        });
+        let said = match result {
+            Ok(Found::Added) => format!("ok    {name}"),
+            Ok(Found::There) => format!("skip  {name}: already there"),
+            Ok(Found::Nothing) => format!("FAIL  {name}: its music wasn't found"),
+            Ok(Found::Different) => {
+                format!("FAIL  {name}: your music is a different version, so the steps wouldn't fit")
+            }
+            Err(why) => format!("FAIL  {name}: {why:#}"),
+        };
+        fine &= !said.starts_with("FAIL");
+        println!("{said}");
+    }
+    Ok(fine)
 }
 
 /// Try again for a while when a site turns us away for the moment.

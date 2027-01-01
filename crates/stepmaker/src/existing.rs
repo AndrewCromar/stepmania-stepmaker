@@ -20,6 +20,8 @@ pub enum Existing {
     Older,
     /// We made it, but its steps were edited afterwards.
     Edited,
+    /// It came in a pack, with somebody's own steps.
+    Shared,
     /// Somebody else made its steps.
     NotOurs,
 }
@@ -54,6 +56,7 @@ pub fn existing_song(folder: &Path) -> Option<Existing> {
     let changed = charts.len() > 1 || marker.as_ref().is_some_and(|m| m["chart"] != json!(fingerprint(&sm)));
     Some(match made_by {
         _ if changed => Existing::Edited,
+        _ if marker.as_ref().is_some_and(|m| m["shared"] == true) => Existing::Shared,
         Some(VERSION) => Existing::Current,
         _ => Existing::Older,
     })
@@ -171,6 +174,12 @@ pub(crate) fn mark(folder: &Path, sm: &str, settings: &Settings, sped: Speed, li
         "nudge_ms": settings.nudge_ms,
         "full_length": settings.full_length,
     });
+    write(&folder.join(MARKER), format!("{notes:#}\n").as_bytes())
+}
+
+/// Note down that a song came in a pack.
+pub(crate) fn mark_shared(folder: &Path, chart: &str, link: Option<&str>) -> Result<()> {
+    let notes = json!({ "version": VERSION, "link": link, "chart": fingerprint(chart.as_bytes()), "shared": true });
     write(&folder.join(MARKER), format!("{notes:#}\n").as_bytes())
 }
 
