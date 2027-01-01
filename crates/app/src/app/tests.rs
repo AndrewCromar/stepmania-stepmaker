@@ -243,7 +243,12 @@ fn a_mix_from_start_to_end() {
     wait(&mut harness, has(&mix, 2));
     assert_eq!(std::fs::read_dir(&mix).unwrap().count(), 2);
 
-    // The mix itself.
+    // The mix itself. Clicking it goes back from a song to the mix.
+    click(&mut harness, "Song 3");
+    assert!(harness.query_by_label("Delete mix").is_none());
+    shot(&mut harness, "12-faded");
+    click(&mut harness, "Road Trip");
+    assert!(harness.state().picked.is_empty() && harness.query_by_label("Delete mix").is_some());
     shot(&mut harness, "12-mix");
     type_in(&mut harness, "Name", "Long Drive");
     harness.key_press(Key::Enter);

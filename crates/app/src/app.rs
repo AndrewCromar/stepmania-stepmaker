@@ -179,10 +179,11 @@ impl App {
         self.picking.is_some()
     }
 
+    /// Show a mix. Doing that again goes from its songs back to the mix itself.
     pub fn look_at(&mut self, view: View) {
+        self.picked.clear();
         if self.view != view {
             self.view = view;
-            self.picked.clear();
             (self.anchor, self.editor, self.naming) = (None, None, None);
         }
     }
@@ -363,6 +364,7 @@ impl App {
             })
             .inner
         };
+        let faded = !self.picked.is_empty();
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             if heading(ui, "MY MIXES", "New mix") && self.has_folder() {
@@ -371,7 +373,7 @@ impl App {
             for (folder, name, count) in self.mixes() {
                 let view = View::Mix(folder);
                 let (picked, status) = (self.view == view, count.to_string());
-                if (Row { name: &name, status: &status, picked, ..Row::default() }).show(ui).clicked() {
+                if (Row { name: &name, status: &status, picked, faded, ..Row::default() }).show(ui).clicked() {
                     self.look_at(view);
                 }
             }
@@ -410,7 +412,7 @@ impl App {
                     };
                     let view = View::Repo(source.repo.clone(), mix.to_string());
                     let picked = self.view == view;
-                    let row = Row { name: mix, status: &status, picked, color, name_color, ..Row::default() };
+                    let row = Row { name: mix, status: &status, picked, faded, color, name_color, ..Row::default() };
                     if ui.push_id(source.repo.id(), |ui| row.show(ui)).inner.clicked() {
                         go = Some(view);
                     }
@@ -519,6 +521,7 @@ impl App {
                     below: if line.artist.is_empty() { " " } else { &line.artist },
                     status: &line.status,
                     picked: self.picked.contains(&line.pick),
+                    faded: false,
                     color: Some(line.color),
                     name_color: line.name_color,
                 };

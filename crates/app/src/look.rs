@@ -109,6 +109,8 @@ pub struct Row<'a> {
     /// On the right.
     pub status: &'a str,
     pub picked: bool,
+    /// Picked, but something inside it is what's being looked at.
+    pub faded: bool,
     pub color: Option<Color32>,
     pub name_color: Option<Color32>,
 }
@@ -125,7 +127,8 @@ impl Row<'_> {
         }
         let visuals = ui.visuals();
         if self.picked {
-            ui.painter().rect_filled(rect, 5.0, visuals.selection.bg_fill);
+            let gray = Color32::from_gray(if response.hovered() { 62 } else { 52 });
+            ui.painter().rect_filled(rect, 5.0, if self.faded { gray } else { visuals.selection.bg_fill });
         } else if response.hovered() {
             ui.painter().rect_filled(rect, 5.0, Color32::from_gray(40));
         }
