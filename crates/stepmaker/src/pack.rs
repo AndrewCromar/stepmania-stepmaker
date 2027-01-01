@@ -65,7 +65,7 @@ impl Pack {
     }
 
     fn from_text(text: &[u8]) -> Result<Pack> {
-        let all: Value = serde_json::from_slice(text).context("that isn't a pack, or it's damaged")?;
+        let all: Value = serde_json::from_slice(text).ok().context("that isn't a pack, or it's damaged")?;
         match all["app"].as_str() {
             Some(APP) => {}
             Some("yarg-chartmaker") => bail!("that pack is for YARG, so it needs Chartmaker"),

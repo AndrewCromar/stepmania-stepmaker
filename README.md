@@ -113,6 +113,8 @@ The download also has `stepmaker`, which does the same without a window:
 ```bash
 stepmaker ~/Music/road-trip -o "Road Trip"
 stepmaker "https://example.com/playlist" -o "Road Trip"
+stepmaker --share road-trip.steppack "Road Trip"
+stepmaker road-trip.steppack -o Songs --music ~/Music
 ```
 
 Run `stepmaker --help` for all the options.
@@ -128,8 +130,20 @@ Run `stepmaker --help` for all the options.
 
 ## Sharing songs
 
-Packs contain a copy of the music. Only share ones whose music you have
-permission to share. This repo ignores audio files and charts for that reason.
+**Share…** saves a mix, or some of its songs, as one small `.steppack` file to send to people. It has the
+steps, but not the music or pictures.
+
+To add one, drop it on the window. Then choose the folder with your music, or get the songs from their
+links. Nothing has to be made again, so it takes seconds.
+
+- It listens for the right recording, so file names don't have to match exactly.
+- If your file starts earlier or later, the music is moved to fit the steps. A different version, like
+  a live one, is turned down.
+- Songs that were shortened are shortened the same way again.
+- Only use links to music you have permission to download.
+
+Finished song folders do contain a copy of the music. Only share those if you have permission to share
+the music. This repo ignores audio files and charts for that reason.
 
 ## Building
 

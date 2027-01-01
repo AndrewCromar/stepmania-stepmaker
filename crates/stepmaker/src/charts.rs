@@ -178,7 +178,7 @@ impl Outline {
         let halves_only = sub == 4 && (style.finest == 2 || 15.0 / bpm < 0.085);
         let allowed = |p: usize| match style.finest {
             1 => p.is_multiple_of(sub),
-            _ => !halves_only || p % 2 == 0,
+            _ => !halves_only || p.is_multiple_of(2),
         };
         let room = (0..per).filter(|p| allowed(*p)).count() as f64;
         let pulse = |p: usize| match p {
