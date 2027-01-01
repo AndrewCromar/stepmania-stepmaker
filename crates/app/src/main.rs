@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod easy;
+mod dialogs;
+mod library;
+mod look;
+mod maker;
 mod news;
 mod notify;
 mod queue;
+mod repos;
 mod share;
 
 fn main() -> eframe::Result {
@@ -13,8 +17,8 @@ fn main() -> eframe::Result {
         .with_title("Stepmaker")
         .with_icon(icon)
         .with_app_id("stepmania-stepmaker")
-        .with_inner_size([860.0, 600.0])
-        .with_min_inner_size([720.0, 480.0]);
+        .with_inner_size([1100.0, 680.0])
+        .with_min_inner_size([820.0, 480.0]);
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
     // The window library can't receive dropped files on Wayland yet, so go

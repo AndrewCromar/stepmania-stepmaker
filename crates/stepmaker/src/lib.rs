@@ -23,6 +23,7 @@ mod link;
 pub mod music;
 pub mod pack;
 pub mod print;
+pub mod repo;
 mod rng;
 pub mod sm;
 mod tempo;
@@ -34,16 +35,16 @@ mod shelf;
 pub mod update;
 
 pub use cut::{Cut, LONG};
-pub use existing::{Existing, back_up, backup_folder, existing_song, reopen, songs_in};
+pub use existing::{Existing, back_up, backup_folder, edit, existing_song, note_origin, reopen, songs_in};
 pub use link::{Downloader, TRIES, Track, is_link, may_pass, pause_after};
-pub use shelf::Shelf;
+pub use shelf::{Shelf, Shelved, key, same_page};
 pub use tempo::{Grid, Tempo};
 
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 
 /// Corrections for when the automatic guess is off.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     /// Fix the tempo instead of detecting it.
     pub bpm: Option<f64>,
@@ -175,14 +176,31 @@ pub struct Made {
 
 /// Folder a song goes in, inside its pack.
 pub fn folder_name(tags: &Tags) -> String {
-    file_name(&if tags.artist.is_empty() { tags.title.clone() } else { format!("{} - {}", tags.artist, tags.title) })
+    if tags.artist.is_empty() {
+        return file_name(&tags.title);
+    }
+    let whole = format!("{} - {}", tags.artist, tags.title);
+    if whole.chars().count() <= LONGEST {
+        return file_name(&whole);
+    }
+    // With a long list of artists, there'd be no room left for the title.
+    let first: String = main_artist(&tags.artist).chars().take(LONGEST / 2).collect();
+    file_name(&format!("{} - {}", first.trim(), tags.title))
+}
+
+/// How long names of folders get.
+const LONGEST: usize = 80;
+
+/// The first of somebody and others.
+pub fn main_artist(artist: &str) -> &str {
+    artist.split(['&', ',', ';', '/']).next().unwrap_or_default().trim()
 }
 
 /// Any name as one that a folder can have on every system.
 pub fn file_name(name: &str) -> String {
     let clean: String =
         name.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
-    let short: String = clean.trim_matches([' ', '.']).chars().take(80).collect();
+    let short: String = clean.trim_matches([' ', '.']).chars().take(LONGEST).collect();
     if short.is_empty() { "song".into() } else { short.trim_end_matches([' ', '.']).into() }
 }
 

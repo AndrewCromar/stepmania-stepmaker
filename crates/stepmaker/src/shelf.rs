@@ -2,17 +2,23 @@
 
 use crate::existing::{Existing, field, marker, songs_in};
 use crate::link::Track;
+use crate::{Tags, folder_name, main_artist};
 use std::path::{Path, PathBuf};
 
 /// The songs in a mix.
-pub struct Shelf(Vec<Song>);
+pub struct Shelf(Vec<Shelved>);
 
-struct Song {
-    folder: PathBuf,
-    existing: Existing,
-    link: Option<String>,
-    title: String,
-    artist: String,
+/// A finished song, and what it's recognised by.
+#[derive(Clone, Debug)]
+pub struct Shelved {
+    pub folder: PathBuf,
+    pub existing: Existing,
+    /// The page its music is from.
+    pub link: Option<String>,
+    pub title: String,
+    pub artist: String,
+    /// Where in a repository it's from, and which version of it this is.
+    pub origin: Option<(String, String)>,
 }
 
 impl Shelf {
@@ -21,10 +27,17 @@ impl Shelf {
             let sm = std::fs::read(folder.join("song.sm")).unwrap_or_default();
             let sm = String::from_utf8_lossy(&sm);
             let get = |key| field(&sm, key).unwrap_or_default();
-            let link = marker(&folder).and_then(|m| Some(same_page(m["link"].as_str()?)));
-            Song { existing, link, title: get("TITLE"), artist: get("ARTIST"), folder }
+            let marker = marker(&folder).unwrap_or_default();
+            let text = |key: &str| marker[key].as_str().map(String::from);
+            let link = text("link").map(|l| same_page(&l));
+            let origin = text("origin").zip(text("origin_version"));
+            Shelved { existing, link, origin, title: get("TITLE"), artist: get("ARTIST"), folder }
         };
         Shelf(songs_in(pack).into_iter().map(read).collect())
+    }
+
+    pub fn songs(&self) -> &[Shelved] {
+        &self.0
     }
 
     /// Find a song by its link, or else by its title and artist.
@@ -36,8 +49,19 @@ impl Shelf {
     }
 }
 
+impl Shelved {
+    /// The names it may have elsewhere, each as its [`key`].
+    pub fn keys(&self) -> Vec<String> {
+        let artist = if self.artist == "Unknown artist" { "" } else { &self.artist };
+        let tags = Tags { title: self.title.clone(), artist: artist.into(), ..Tags::default() };
+        let folder = self.folder.file_name().unwrap_or_default().to_string_lossy();
+        let first = main_artist(artist);
+        vec![key(&folder), key(&folder_name(&tags)), key(&format!("{first} - {}", self.title))]
+    }
+}
+
 /// YouTube has several addresses for the same video.
-fn same_page(url: &str) -> String {
+pub fn same_page(url: &str) -> String {
     let video =
         url.split_once("youtube.com/watch?").and_then(|(_, rest)| rest.split('&').find(|p| p.starts_with("v=")));
     video.or_else(|| url.split_once("youtu.be/").map(|(_, id)| id)).map_or(url, |id| id.trim_start_matches("v=")).into()
@@ -50,7 +74,7 @@ fn same_song(title: &str, artist: &str, track: &Track) -> bool {
     if title.is_empty() {
         return false;
     }
-    let first = artist.split(['&', ',', ';', '/']).next().unwrap_or_default();
+    let first = main_artist(artist);
     [artist, first].iter().map(|a| plain(a)).any(|artist| {
         if artist.is_empty() || artist == "unknownartist" {
             return found == title;
@@ -60,6 +84,11 @@ fn same_song(title: &str, artist: &str, track: &Track) -> bool {
             || found == format!("{artist}{title}")
             || found == format!("{title}{artist}")
     })
+}
+
+/// Words that are the same for the same song, however it's written.
+pub fn key(name: &str) -> String {
+    plain(name)
 }
 
 /// Just the letters and digits that matter, in lower case.
@@ -134,5 +163,24 @@ mod tests {
         }
         assert_eq!(same_page("https://music.youtube.com/watch?v=abc&list=PL1"), same_page("https://youtu.be/abc"));
         assert_eq!(same_page("https://example.com/a"), "https://example.com/a");
+    }
+
+    #[test]
+    fn long_credits_leave_room_for_the_title() {
+        let everyone = "State Champs, Evan Ambrosio, Derek Discanio, Ryan Scott Graham, Tyler Szalkowski, Anton DeLost";
+        let song = |title: &str| Tags { title: title.into(), artist: everyone.into(), ..Tags::default() };
+        assert_eq!(folder_name(&song("Common Sense")), "State Champs - Common Sense");
+        assert_eq!(folder_name(&song("I Still Want To")), "State Champs - I Still Want To");
+        let shelved = Shelved {
+            // The name it got from an earlier version.
+            folder: folder_name(&song("Common Sense")).into(),
+            existing: Existing::Older,
+            link: None,
+            title: "Common Sense".into(),
+            artist: everyone.into(),
+            origin: None,
+        };
+        assert!(shelved.keys().contains(&key("State Champs - Common Sense")));
+        assert_ne!(key("State Champs - Common Sense"), key("State Champs - Common Sense (Acoustic)"));
     }
 }

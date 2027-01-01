@@ -1,7 +1,6 @@
 //! Saying that a long list is finished, for people doing something else.
 
-use crate::easy::Sum;
-use crate::queue::{Queue, State};
+use crate::queue::{Entry, Queue, State};
 use std::collections::HashSet;
 
 /// Shows a notification. Tests bring their own.
@@ -16,7 +15,7 @@ pub struct Watch {
 impl Watch {
     /// What to say, right when the last song is finished.
     pub fn look(&mut self, queue: &mut Queue) -> Option<String> {
-        let busy: Vec<usize> = queue.entries.iter().filter(|e| e.busy()).map(|e| e.id).collect();
+        let busy: Vec<usize> = queue.entries.iter().filter(|e| e.unfinished()).map(|e| e.id).collect();
         if !busy.is_empty() {
             if self.seen.is_empty() {
                 queue.stopped = false;
@@ -29,11 +28,16 @@ impl Watch {
             return None;
         }
         // Finding out that a song is there already isn't news.
-        let count =
-            |f: fn(&State) -> bool| queue.entries.iter().filter(|e| seen.contains(&e.id) && f(&e.state)).count();
-        let made = count(|s| *s == State::Done);
-        let failed = count(|s| matches!(s, State::Failed(_)));
-        (made + failed > 0).then(|| Sum { made, failed, ..Sum::default() }.result())
+        let count = |f: fn(&Entry) -> bool| queue.entries.iter().filter(|e| seen.contains(&e.id) && f(e)).count();
+        let songs = |n: usize| if n == 1 { "1 song".to_string() } else { format!("{n} songs") };
+        let parts = [
+            (count(|e| e.state == State::Done), "ready"),
+            (count(Entry::needs_music), if count(Entry::needs_music) == 1 { "needs music" } else { "need music" }),
+            (count(|e| e.failed() && !e.needs_music()), "didn't work"),
+        ];
+        let said: Vec<String> =
+            parts.iter().filter(|p| p.0 > 0).map(|(n, what)| format!("{} {what}", songs(*n))).collect();
+        (!said.is_empty()).then(|| said.join(", "))
     }
 }
 

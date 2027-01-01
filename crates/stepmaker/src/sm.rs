@@ -51,7 +51,7 @@ pub fn write(header: &Header, grid: &Grid, beats: usize, charts: &[Chart]) -> St
     out
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

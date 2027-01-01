@@ -1,168 +1,195 @@
-//! The list of songs and the threads that work through it.
+//! The songs being worked on, and the threads that do it.
 
+use crate::maker::{self, Made, Maker, Settings, Source, Stop};
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use stepmaker::{
-    Difficulty, Downloader, Existing, Settings, Shelf, TRIES, Tags, Tempo, Track, back_up, backup_folder,
-    existing_song, file_name, folder_name, is_audio, make_song_in, may_pass, pause_after, reopen,
-};
+use stepmaker::pack::{Pack, Song};
+use stepmaker::repo::{Item, Listing};
+use stepmaker::{Downloader, TRIES, Tags, Track, back_up, folder_name, may_pass, pause_after, same_page};
+use stepmaker::{Existing, Shelf, existing_song, note_origin};
 use tempfile::TempDir;
 
-/// The mix for songs that aren't from a playlist or folder.
+/// The pages songs somebody already has are from, and where those songs are.
+pub type Links = HashMap<String, PathBuf>;
+
+/// Where songs go that aren't in any mix.
 pub const UNSORTED: &str = "Unsorted";
+/// A mix whose name isn't known yet.
+pub const NEW_MIX: &str = "New mix";
 
-/// Which mix songs that are being added go in.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Place {
-    /// The one chosen in the window by the time they're made.
-    Chosen,
-    /// One in this songs folder, named after the playlist or folder they're from.
-    Sorted(PathBuf),
-    /// This one.
-    In(PathBuf),
-}
-
-impl Place {
-    /// The mix's folder, unless that's still open.
-    fn folder(&self, from: Option<&str>) -> Option<PathBuf> {
-        match self {
-            Place::Chosen => None,
-            Place::Sorted(songs) => Some(songs.join(file_name(from.unwrap_or(UNSORTED)))),
-            Place::In(mix) => Some(mix.clone()),
-        }
-    }
-}
-
+/// A song that's being made or added.
 pub struct Entry {
     pub id: usize,
-    /// The audio file. Empty while a link is still being downloaded.
-    pub source: PathBuf,
+    /// The mix it goes in.
+    pub mix: PathBuf,
+    /// Its sound files, of which there are none while a link is still being downloaded.
+    pub source: Source,
     link: Option<Link>,
-    pub tags: Tags,
+    /// Set if the steps are there already, and only the music is needed.
+    recipe: Option<Recipe>,
     pub settings: Settings,
     pub state: State,
-    /// The result of the last time it was made.
     pub made: Option<Made>,
-    /// The finished song this one is a new version of.
+    /// The finished song this is about, if there is one.
     home: Option<PathBuf>,
-    /// What was asked for that time, to notice later edits.
-    asked: Option<(Tags, Settings, PathBuf)>,
-    /// The mix whose song this will replace once it's downloaded.
-    replaces_in: Option<PathBuf>,
-    /// The mix it goes in, if that was settled when it was added.
-    goes: Option<PathBuf>,
-    /// Gone once the entry is removed, so it isn't made anymore.
-    wanted: Arc<()>,
+    /// May that be replaced?
+    replace: bool,
+    stop: Stop,
+    /// Gone once the entry is removed or stopped, which cancels its download.
+    alive: Arc<()>,
 }
 
+#[derive(Clone)]
 struct Link {
     url: String,
     /// Is this one song, or a link whose songs still have to be looked up?
     is_song: bool,
-    place: Place,
-    /// Gone once the entry is removed, which cancels its download.
-    alive: Arc<()>,
+    /// Does its playlist get a mix of its own?
+    own_mix: bool,
+}
+
+/// A song that somebody shared.
+#[derive(Clone)]
+struct Recipe {
+    /// Not there yet when it's still in its repository.
+    song: Option<Arc<Song>>,
+    from: Option<(Arc<Listing>, Item)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
+    /// Waiting for something that has to be there before anything can be made.
     Ready,
     Waiting,
     /// Looking up a link, or downloading its song.
     Fetching,
     /// The download failed and gets another go soon: which try that will be.
     Retrying(u32),
-    Working,
+    /// What's happening, and how much is done from 0 to 1.
+    Working(String, f32),
     Done,
-    /// The mix already had this song, so it was left alone.
-    AlreadyThere(Existing),
+    /// The song was there already, so it was left alone.
+    AlreadyThere,
+    /// Stopped by hand.
+    Stopped,
     Failed(String),
-}
-
-#[derive(Clone, Debug)]
-pub struct Made {
-    pub folder: PathBuf,
-    pub bpm: f64,
-    pub tempo: Tempo,
-    /// Length in seconds, and what it was before it was shortened.
-    pub seconds: f64,
-    pub cut_from: Option<f64>,
-    /// Difficulty, level and number of steps.
-    pub charts: Vec<(Difficulty, u32, usize)>,
 }
 
 impl Entry {
     pub fn busy(&self) -> bool {
-        matches!(self.state, State::Waiting | State::Fetching | State::Retrying(_) | State::Working)
+        matches!(self.state, State::Waiting | State::Fetching | State::Retrying(_) | State::Working(..))
     }
 
-    /// Is there no audio yet, because it comes from a link?
-    pub fn unfetched(&self) -> bool {
-        self.source.as_os_str().is_empty()
+    /// Is it still going to be worked on?
+    pub fn unfinished(&self) -> bool {
+        self.busy() || self.state == State::Ready
     }
 
-    /// The mix it goes in when `chosen` is the one in the window.
-    pub fn mix<'a>(&'a self, chosen: &'a Path) -> &'a Path {
-        self.goes.as_deref().unwrap_or(chosen)
+    /// Could it work another time?
+    pub fn failed(&self) -> bool {
+        matches!(self.state, State::Failed(_) | State::Stopped)
     }
 
-    /// Has anything changed since it was last made?
-    pub fn edited(&self, pack: &Path) -> bool {
-        self.asked
-            .as_ref()
-            .is_some_and(|(t, s, p)| *t != self.tags || p != self.mix(pack) || !same_settings(s, &self.settings))
+    /// Is there no audio yet?
+    fn unfetched(&self) -> bool {
+        self.source.audio.is_empty()
     }
 
-    /// Would "Make songs" do something with it?
-    pub fn wants_making(&self, pack: &Path) -> bool {
-        match self.state {
-            State::Ready => true,
-            State::Done | State::AlreadyThere(_) | State::Failed(_) => self.edited(pack),
-            _ => false,
+    /// Is somebody's own music all that's missing?
+    pub fn needs_music(&self) -> bool {
+        self.recipe.as_ref().is_some_and(|r| r.song.is_some()) && matches!(self.state, State::Failed(_))
+    }
+
+    /// The finished song it's about.
+    pub fn folder(&self) -> Option<&Path> {
+        self.made.as_ref().map(|m| m.folder.as_path()).or(self.home.as_deref())
+    }
+
+    /// Is it this song from a repository?
+    pub fn is_from(&self, origin: &str) -> bool {
+        self.recipe.as_ref().and_then(|r| r.from.as_ref()).is_some_and(|(l, i)| l.origin(i) == origin)
+    }
+
+    /// From 0 to 1.
+    fn done(&self) -> f32 {
+        match &self.state {
+            // Getting a song takes much less time than making it.
+            State::Working(_, part) => 0.1 + 0.9 * part,
+            _ if !self.unfinished() => 1.0,
+            _ if self.unfetched() => 0.0,
+            _ => 0.1,
         }
     }
 }
 
-fn same_settings(a: &Settings, b: &Settings) -> bool {
-    a.bpm == b.bpm
-        && a.speed == b.speed
-        && a.shift_beats == b.shift_beats
-        && a.nudge_ms == b.nudge_ms
-        && a.full_length == b.full_length
+/// How the whole list is doing.
+#[derive(Debug, Default, PartialEq)]
+pub struct Sum {
+    pub all: usize,
+    pub settled: usize,
+    /// From 0 to 1.
+    pub done: f32,
 }
 
 struct Job {
     id: usize,
-    source: PathBuf,
-    pack: PathBuf,
-    tags: Tags,
+    source: Source,
+    mix: PathBuf,
     settings: Settings,
-    /// Where we put this song earlier, which is ours to replace.
-    ours: Option<PathBuf>,
+    recipe: Option<Recipe>,
     home: Option<PathBuf>,
     replace: bool,
-    wanted: Weak<()>,
+    stop: Stop,
 }
 
 /// Is yt-dlp being installed?
 #[derive(PartialEq)]
-pub enum Install {
+enum Install {
     Idle,
     Running,
-    Failed(String),
 }
 
 /// A song to download.
 struct Errand {
     id: usize,
     downloader: Downloader,
-    url: String,
+    url: Option<String>,
+    recipe: Option<Recipe>,
+    /// Look whether the song is there already, once it's known what it is.
+    links: Option<Arc<Links>>,
     alive: Weak<()>,
     /// Which try this is, counted from 1.
     attempt: u32,
+}
+
+impl Errand {
+    /// Find out what the song is, if that's only known by its repository. True if it's there already.
+    fn look(&mut self, tell: &impl Fn(Event)) -> Result<bool> {
+        let Some(recipe) = &mut self.recipe else { return Ok(false) };
+        if let (None, Some((listing, item))) = (&recipe.song, &recipe.from) {
+            let pack = Pack::read(&listing.fetch(item).context("couldn't get it from its repo")?)?;
+            let song = Arc::new(pack.songs.into_iter().next().context("there's no song in that file")?);
+            recipe.song = Some(song.clone());
+            tell(Event::Known(self.id, song));
+        }
+        let Some(song) = &recipe.song else { return Ok(false) };
+        self.url = song.link.clone();
+        let link = self.url.as_deref().map(same_page);
+        if let Some(folder) = link.and_then(|l| self.links.as_ref()?.get(&l).cloned()).filter(|f| f.is_dir()) {
+            if let Some((listing, item)) = &recipe.from {
+                // To know it again without its file. Songs we didn't make can't be marked, which is fine.
+                let _ = note_origin(&folder, &listing.origin(item), &item.version);
+            }
+            tell(Event::There(self.id, folder));
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 /// Work through downloads one at a time, to go easy on the site. One that fails
@@ -189,9 +216,14 @@ fn download_all(inbox: &Receiver<Errand>, folder: Option<&Path>, tell: impl Fn(E
             }
         };
         tell(Event::Fetching(errand.id));
-        let result = match folder {
-            Some(folder) => errand.downloader.fetch(&errand.url, folder),
-            None => Err(anyhow::anyhow!("couldn't make a download folder")),
+        let result = match errand.look(&tell) {
+            Ok(true) => continue,
+            Ok(false) => match (folder, &errand.url) {
+                (Some(folder), Some(url)) => errand.downloader.fetch(url, folder),
+                (_, None) => Err(anyhow::anyhow!("it has no link, so pick the music yourself")),
+                (None, _) => Err(anyhow::anyhow!("couldn't make a download folder")),
+            },
+            Err(why) => Err(why),
         };
         match result {
             Err(e) if may_pass(&e) && errand.attempt < TRIES => {
@@ -217,35 +249,58 @@ fn pause(attempt: u32) -> Duration {
 }
 
 fn explain(error: &anyhow::Error) -> String {
-    if may_pass(error) {
-        format!("{error:#} (tried {TRIES} times; updating yt-dlp may help)")
-    } else {
-        format!("{error:#}")
-    }
+    if may_pass(error) { format!("{error:#} (tried {TRIES} times)") } else { format!("{error:#}") }
 }
 
 enum Event {
     Installed(Result<Downloader, String>),
     Listed(usize, Result<Vec<Track>, String>),
     Fetching(usize),
+    Known(usize, Arc<Song>),
+    There(usize, PathBuf),
     Retrying(usize, u32),
     Fetched(usize, Result<(PathBuf, Box<Tags>), String>),
-    Found(PathBuf, Box<Tags>, Option<PathBuf>),
-    Started(usize),
-    Finished(usize, Result<Outcome, String>),
+    Found(Box<Source>, Settings, PathBuf),
+    /// Songs from a file somebody shared.
+    Shared(Pack, PathBuf),
+    /// A file that isn't any use, and why.
+    Useless(PathBuf, String, PathBuf),
+    /// A finished song that's to be made again.
+    Opened(PathBuf, Result<Box<(Source, Settings)>, String>),
+    /// About making a song, unless that was stopped in the meantime.
+    Working(usize, Stop, String, f32),
+    Finished(usize, Stop, Result<Outcome, String>),
+}
+
+enum Outcome {
+    Made(Made),
+    /// There was a song already, and it was left alone.
+    Kept(PathBuf),
 }
 
 pub struct Queue {
     pub entries: Vec<Entry>,
-    jobs: Sender<Job>,
+    /// Is something missing that has to be there before songs can be made?
+    held: bool,
+    /// For songs to make, and for ones that only need putting together.
+    /// Gone when closing, which ends the workers.
+    jobs: Option<(Sender<Job>, Sender<Job>)>,
+    workers: Vec<JoinHandle<()>>,
     errands: Sender<Errand>,
     downloader: Downloader,
-    pub install: Install,
+    install: Install,
+    links: Arc<Links>,
     events: Receiver<Event>,
     report: Sender<Event>,
     /// Called from worker threads when there is news.
     wake: Arc<dyn Fn() + Send + Sync>,
     next_id: usize,
+    /// Mixes with a song that changed since the last look.
+    pub changed: Vec<PathBuf>,
+    /// Mixes that turned out to be called something else: from and to.
+    pub renamed: Vec<(PathBuf, PathBuf)>,
+    /// The first song added since there was last nothing to do.
+    batch: usize,
     /// Was something stopped by hand?
     pub stopped: bool,
     /// Where downloads are kept so songs can be made again. Deleted with the queue.
@@ -254,33 +309,28 @@ pub struct Queue {
 
 impl Queue {
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Queue {
-        Queue::with_downloader(Downloader::new(), wake)
+        Queue::with(Downloader::new(), Arc::new(maker::make), wake)
     }
 
-    pub fn with_downloader(downloader: Downloader, wake: impl Fn() + Send + Sync + 'static) -> Queue {
-        let (jobs, inbox) = channel::<Job>();
+    pub fn with(downloader: Downloader, maker: Arc<Maker>, wake: impl Fn() + Send + Sync + 'static) -> Queue {
         let (report, events) = channel();
-        let (inbox, wake) = (Arc::new(Mutex::new(inbox)), Arc::new(wake) as Arc<dyn Fn() + Send + Sync>);
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 3);
-        for _ in 0..workers {
-            let (inbox, report, wake) = (inbox.clone(), report.clone(), wake.clone());
-            std::thread::spawn(move || {
-                loop {
-                    let Ok(job) = inbox.lock().unwrap().recv() else { return };
-                    if job.wanted.strong_count() == 0 {
-                        continue;
+        let wake = Arc::new(wake) as Arc<dyn Fn() + Send + Sync>;
+        let mut workers = vec![];
+        let mut line = |count: usize| {
+            let (jobs, inbox) = channel::<Job>();
+            let inbox = Arc::new(Mutex::new(inbox));
+            for _ in 0..count {
+                let (inbox, report, wake, maker) = (inbox.clone(), report.clone(), wake.clone(), maker.clone());
+                workers.push(std::thread::spawn(move || {
+                    loop {
+                        let Ok(job) = inbox.lock().unwrap().recv() else { return };
+                        work(job, &*maker, &report, &*wake);
                     }
-                    let id = job.id;
-                    let _ = report.send(Event::Started(id));
-                    wake();
-                    // One broken file must not take the whole queue down with it.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)))
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("something went wrong inside the step maker")));
-                    let _ = report.send(Event::Finished(id, result.map_err(|e| format!("{e:#}"))));
-                    wake();
-                }
-            });
-        }
+                }));
+            }
+            jobs
+        };
+        let jobs = (line(maker::workers()), line(1));
         let (errands, inbox) = channel::<Errand>();
         let (news, nudge) = (report.clone(), wake.clone());
         let downloads = tempfile::Builder::new().prefix("stepmaker-").tempdir().ok();
@@ -293,85 +343,172 @@ impl Queue {
         });
         Queue {
             entries: vec![],
-            jobs,
+            held: false,
+            jobs: Some(jobs),
+            workers,
             errands,
             downloader,
+            install: Install::Idle,
+            links: Arc::default(),
             events,
             report,
             wake,
             next_id: 0,
+            changed: vec![],
+            renamed: vec![],
+            batch: 0,
             stopped: false,
             _downloads: downloads,
-            install: Install::Idle,
         }
     }
 
-    fn push(&mut self, source: PathBuf, link: Option<Link>, tags: Tags, state: State) -> usize {
+    fn push(&mut self, mix: &Path, source: Source, link: Option<Link>, settings: Settings) -> usize {
         self.next_id += 1;
-        let (settings, id) = (Settings::default(), self.next_id);
+        let id = self.next_id;
+        if !self.working() {
+            self.batch = id;
+        }
         self.entries.push(Entry {
             id,
+            mix: mix.to_path_buf(),
             source,
             link,
-            tags,
+            recipe: None,
             settings,
-            state,
+            state: State::Waiting,
             made: None,
             home: None,
-            asked: None,
-            replaces_in: None,
-            goes: None,
-            wanted: Arc::new(()),
+            replace: false,
+            stop: Stop::default(),
+            alive: Arc::new(()),
         });
         id
     }
 
-    /// Add the song or playlist behind a link. Adding it again retries what failed.
-    pub fn add_link(&mut self, url: &str, place: Place) {
-        if !self.make_room(url, None) {
-            return;
-        }
-        let tags = Tags { title: url.into(), ..Default::default() };
-        let link = Link { url: url.into(), is_song: false, place, alive: Arc::new(()) };
-        let id = self.push(PathBuf::new(), Some(link), tags, State::Waiting);
-        self.fetch(id);
+    pub fn entry(&self, id: usize) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.id == id)
     }
 
-    /// Forget an earlier failure to get `url` for this mix, or that it was already there. False if it's
-    /// already in the list.
-    fn make_room(&mut self, url: &str, goes: Option<&Path>) -> bool {
-        let same = |e: &Entry| e.link.as_ref().is_some_and(|l| l.url == url) && e.goes.as_deref() == goes;
-        let settled = |e: &Entry| matches!(e.state, State::Failed(_) | State::AlreadyThere(_));
-        self.entries.retain(|e| !(same(e) && e.unfetched() && settled(e)));
+    fn change(&mut self, id: usize, change: impl FnOnce(&mut Entry)) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            change(entry);
+        }
+    }
+
+    /// Start a new list, unless there's still work on this one.
+    pub fn make_way(&mut self) {
+        if !self.working() {
+            self.entries.retain(|e| e.failed());
+        }
+    }
+
+    pub fn working(&self) -> bool {
+        self.entries.iter().any(Entry::unfinished)
+    }
+
+    /// Hold back songs that have to be made, or let them go.
+    pub fn hold(&mut self, held: bool) {
+        if std::mem::replace(&mut self.held, held) && !held {
+            let ready: Vec<usize> = self.entries.iter().filter(|e| e.state == State::Ready).map(|e| e.id).collect();
+            ready.into_iter().for_each(|id| self.make(id));
+        }
+    }
+
+    /// Tell it what somebody already has.
+    pub fn know(&mut self, links: Links) {
+        self.links = Arc::new(links);
+    }
+
+    /// Add the song or playlist behind a link.
+    pub fn add_link(&mut self, url: &str, mix: &Path) {
+        self.look_up(url, mix, false);
+    }
+
+    /// Make a mix from a playlist, with its name. Until that's known, it's called `NEW_MIX`.
+    pub fn add_playlist(&mut self, url: &str, songs: &Path) {
+        self.look_up(url, &songs.join(NEW_MIX), true);
+    }
+
+    fn look_up(&mut self, url: &str, mix: &Path, own_mix: bool) {
+        if self.make_room(url, mix) {
+            let tags = Tags { title: url.into(), ..Default::default() };
+            let link = Link { url: url.into(), is_song: false, own_mix };
+            let id = self.push(mix, Source { audio: vec![], tags }, Some(link), Settings::default());
+            self.fetch(id);
+        }
+    }
+
+    /// Forget how it went with `url` in this mix before. False if it's still being worked on.
+    fn make_room(&mut self, url: &str, mix: &Path) -> bool {
+        let same = |e: &Entry| e.mix == mix && e.link.as_ref().is_some_and(|l| l.url == url);
+        self.entries.retain(|e| !same(e) || e.unfinished());
         !self.entries.iter().any(same)
     }
 
-    /// Look up or download an entry's link.
-    fn fetch(&mut self, id: usize) {
-        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else { return };
-        let Some(link) = &entry.link else { return };
-        let url = link.url.clone();
-        if link.place != Place::Chosen && !self.downloader.is_installed() {
-            // It's fetched once the downloader is there.
-            entry.state = State::Waiting;
-            if self.install != Install::Running {
-                self.install_downloader();
-            }
+    /// Add a song from a repository. One that's in `home` already is replaced.
+    pub fn add_shared(&mut self, listing: &Arc<Listing>, item: &Item, mix: &Path, home: Option<PathBuf>) {
+        let origin = listing.origin(item);
+        self.entries.retain(|e| !e.is_from(&origin) || e.unfinished());
+        if self.entries.iter().any(|e| e.is_from(&origin)) {
             return;
         }
-        if link.is_song {
-            entry.state = State::Waiting;
+        let (artist, title) = item.name.split_once(" - ").unwrap_or(("", &item.name));
+        let tags = Tags { title: title.into(), artist: artist.into(), ..Default::default() };
+        let id = self.push(mix, Source { audio: vec![], tags }, None, Settings::default());
+        self.change(id, |e| {
+            e.recipe = Some(Recipe { song: None, from: Some((listing.clone(), item.clone())) });
+            (e.replace, e.home) = (home.is_some(), home);
+        });
+        self.fetch(id);
+    }
+
+    /// Add what's in a file that somebody shared.
+    fn add_pack(&mut self, pack: Pack, mix: &Path) {
+        for song in pack.songs {
+            let tags = Tags { title: song.title.clone(), artist: song.artist.clone(), ..Default::default() };
+            let home = mix.join(song.folder_name());
+            let same =
+                |e: &Entry| e.recipe.is_some() && e.mix == mix && folder_name(&e.source.tags) == folder_name(&tags);
+            self.entries.retain(|e| !same(e) || e.unfinished());
+            if self.entries.iter().any(same) {
+                continue;
+            }
+            let id = self.push(mix, Source { audio: vec![], tags: tags.clone() }, None, Settings::default());
+            if existing_song(&home).is_some() {
+                self.change(id, |e| (e.home, e.state) = (Some(home), State::AlreadyThere));
+                continue;
+            }
+            self.change(id, |e| e.recipe = Some(Recipe { song: Some(Arc::new(song)), from: None }));
+            self.fetch(id);
+        }
+    }
+
+    /// Look up or download what an entry needs.
+    fn fetch(&mut self, id: usize) {
+        let installed = self.downloader.is_installed();
+        let links = self.links.clone();
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else { return };
+        entry.state = State::Waiting;
+        if !installed {
+            // It's fetched once the downloader is there.
+            self.install_downloader();
+            return;
+        }
+        if entry.link.as_ref().is_none_or(|l| l.is_song) {
             let _ = self.errands.send(Errand {
                 id,
                 downloader: self.downloader.clone(),
-                url,
-                alive: Arc::downgrade(&link.alive),
+                url: entry.link.as_ref().map(|l| l.url.clone()),
+                recipe: entry.recipe.clone(),
+                links: (!entry.replace).then_some(links),
+                alive: Arc::downgrade(&entry.alive),
                 attempt: 1,
             });
             return;
         }
         entry.state = State::Fetching;
-        let alive = Arc::downgrade(&link.alive);
+        let (url, alive) =
+            (entry.link.as_ref().map(|l| l.url.clone()).unwrap_or_default(), Arc::downgrade(&entry.alive));
         let (downloader, report, wake) = (self.downloader.clone(), self.report.clone(), self.wake.clone());
         std::thread::spawn(move || {
             for attempt in 1.. {
@@ -381,59 +518,60 @@ impl Queue {
                     Err(_) if again => Event::Retrying(id, attempt + 1),
                     result => Event::Listed(id, result.map_err(|e| explain(&e))),
                 };
+                if alive.strong_count() == 0 {
+                    return;
+                }
                 let _ = report.send(event);
                 wake();
                 if !again {
                     return;
                 }
                 std::thread::sleep(pause(attempt));
-                if alive.strong_count() == 0 {
-                    return;
-                }
             }
         });
     }
 
-    /// Swap a looked-up link for the songs it leads to. Songs that `pack`
+    /// Swap a looked-up link for the songs it leads to. Songs that the mix
     /// already has are pointed out instead of downloaded.
-    fn expand(&mut self, id: usize, tracks: Vec<Track>, pack: Option<&Path>) {
-        let Some(at) = self.entries.iter().position(|e| e.id == id) else { return };
-        let place = self.entries.remove(at).link.map_or(Place::Chosen, |l| l.place);
-        // They're all from the same playlist.
-        let goes = place.folder(tracks.first().and_then(|t| t.playlist.as_deref()));
-        let shelf = goes.as_deref().or(pack).map(Shelf::new);
+    fn expand(&mut self, id: usize, tracks: Vec<Track>) {
+        let Some(at) = self.entries.iter().position(|e| e.id == id && e.busy()) else { return };
+        let Entry { mut mix, link, .. } = self.entries.remove(at);
+        if link.is_some_and(|l| l.own_mix) {
+            let name =
+                tracks.iter().find_map(|t| t.playlist.as_deref()).filter(|n| n.chars().any(char::is_alphanumeric));
+            let named = mix.with_file_name(name.map_or(UNSORTED.into(), stepmaker::file_name));
+            self.renamed.push((mix, named.clone()));
+            mix = named;
+        }
+        let shelf = Shelf::new(&mix);
         for track in tracks {
-            if self.make_room(&track.url, goes.as_deref()) {
-                let there = shelf.as_ref().and_then(|s| s.find(&track)).map(|(f, kind)| (f.to_path_buf(), kind));
-                if let Some((home, _)) = &there {
-                    // Never have two entries for the same finished song.
-                    let same = |e: &Entry| e.home.as_ref() == Some(home);
-                    self.entries.retain(|e| e.busy() || !same(e));
-                    if self.entries.iter().any(same) {
-                        continue;
-                    }
+            if !self.make_room(&track.url, &mix) {
+                continue;
+            }
+            let there = shelf.find(&track).map(|(folder, _)| folder.to_path_buf());
+            if let Some(home) = &there {
+                // Never have two entries for the same finished song.
+                let same = |e: &Entry| e.folder() == Some(home);
+                self.entries.retain(|e| e.busy() || !same(e));
+                if self.entries.iter().any(same) {
+                    continue;
                 }
-                let tags = Tags { title: track.title, artist: track.artist, ..Default::default() };
-                let link = Link { url: track.url, is_song: true, place: place.clone(), alive: Arc::new(()) };
-                let id = self.push(PathBuf::new(), Some(link), tags, State::Waiting);
-                self.with(id, |e| e.goes.clone_from(&goes));
-                match there {
-                    Some((home, kind)) => {
-                        self.with(id, |e| (e.home, e.state) = (Some(home), State::AlreadyThere(kind)));
-                    }
-                    None => self.fetch(id),
-                }
+            }
+            let tags = Tags { title: track.title, artist: track.artist, ..Default::default() };
+            let link = Link { url: track.url, is_song: true, own_mix: false };
+            let id = self.push(&mix, Source { audio: vec![], tags }, Some(link), Settings::default());
+            match there {
+                Some(home) => self.change(id, |e| (e.home, e.state) = (Some(home), State::AlreadyThere)),
+                None => self.fetch(id),
             }
         }
     }
 
-    /// Can links be used, or does yt-dlp have to be installed first?
-    pub fn takes_links(&self) -> bool {
-        self.downloader.is_installed()
-    }
-
     /// Install yt-dlp in the background.
-    pub fn install_downloader(&mut self) {
+    fn install_downloader(&mut self) {
+        if self.install == Install::Running {
+            return;
+        }
         self.install = Install::Running;
         let (report, wake) = (self.report.clone(), self.wake.clone());
         std::thread::spawn(move || {
@@ -442,230 +580,379 @@ impl Queue {
         });
     }
 
-    pub fn downloading(&self) -> bool {
-        self.entries.iter().any(|e| e.busy() && e.unfetched())
-    }
-
-    /// Give up on everything not downloaded yet.
-    pub fn stop_downloads(&mut self) {
-        self.stopped = true;
-        self.entries.retain(|e| !(e.busy() && e.unfetched()));
-    }
-
-    /// Give up on everything that isn't finished. A song that's being made right now still will be.
+    /// Stop everything that isn't finished.
     pub fn stop(&mut self) {
         self.stopped = true;
-        self.entries.retain(|e| !e.busy() && e.state != State::Ready);
+        for entry in self.entries.iter_mut().filter(|e| e.unfinished()) {
+            halt(entry);
+        }
     }
 
-    /// Add files, and any songs inside folders, in the background.
-    pub fn add(&self, paths: Vec<PathBuf>, place: Place) {
-        let (report, wake) = (self.report.clone(), self.wake.clone());
+    /// Stop one song.
+    pub fn stop_one(&mut self, id: usize) {
+        self.stopped = true;
+        self.change(id, halt);
+    }
+
+    pub fn forget(&mut self, id: usize) {
+        self.change(id, |e| e.stop.stop());
+        self.entries.retain(|e| e.id != id);
+    }
+
+    /// Add files, any songs inside folders, and songs that somebody shared.
+    pub fn add(&self, paths: Vec<PathBuf>, mix: &Path) {
+        let (report, wake, mix) = (self.report.clone(), self.wake.clone(), mix.to_path_buf());
         std::thread::spawn(move || {
-            for path in paths {
-                let name = path.file_name().filter(|_| path.is_dir()).map(|n| n.to_string_lossy().into_owned());
-                let goes = place.folder(name.as_deref());
-                for song in find_songs(vec![path]) {
-                    let tags = Tags::read(&song);
-                    let _ = report.send(Event::Found(song, Box::new(tags), goes.clone()));
-                    wake();
-                }
+            let (packs, music): (Vec<PathBuf>, Vec<PathBuf>) =
+                all_files(paths).into_iter().partition(|p| Pack::is_pack(p));
+            for file in packs {
+                let _ = report.send(match Pack::open(&file) {
+                    Ok(pack) => Event::Shared(pack, mix.clone()),
+                    Err(why) => Event::Useless(file, format!("{why:#}"), mix.clone()),
+                });
+                wake();
+            }
+            for (source, settings) in maker::find_songs(music) {
+                let _ = report.send(Event::Found(Box::new(source), settings, mix.clone()));
+                wake();
             }
         });
     }
 
-    /// Take in what the worker threads have done. Returns songs that are new.
-    /// `pack` is where songs are going, to see what it already has.
-    pub fn update(&mut self, pack: Option<&Path>) -> Vec<usize> {
-        let mut new = vec![];
+    /// Take in what the worker threads have done. `prepare` sets how new songs are made.
+    pub fn update(&mut self, prepare: impl Fn(&mut Settings)) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Found(source, tags, goes) => {
-                    if self.entries.iter().any(|e| e.source == source && e.goes == goes) {
-                        continue;
+                Event::Found(source, mut settings, mix) => {
+                    let same = |e: &Entry| e.mix == mix && e.source.audio == source.audio;
+                    self.entries.retain(|e| !same(e) || e.unfinished());
+                    if !self.entries.iter().any(same) {
+                        prepare(&mut settings);
+                        let id = self.push(&mix, *source, None, settings);
+                        self.make(id);
                     }
-                    let id = self.push(source, None, *tags, State::Ready);
-                    self.with(id, |e| e.goes = goes);
-                    new.push(id);
                 }
-                Event::Installed(Ok(downloader)) => {
-                    (self.downloader, self.install) = (downloader, Install::Idle);
-                    self.held().into_iter().for_each(|id| self.fetch(id));
+                Event::Shared(pack, mix) => self.add_pack(pack, &mix),
+                Event::Useless(file, why, mix) => {
+                    let title = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let source = Source { audio: vec![file], tags: Tags { title, ..Default::default() } };
+                    let id = self.push(&mix, source, None, Settings::default());
+                    self.change(id, |e| e.state = State::Failed(why));
                 }
-                Event::Installed(Err(why)) => {
-                    for id in self.held() {
-                        self.with(id, |e| e.state = State::Failed(format!("couldn't get yt-dlp: {why}")));
+                Event::Installed(result) => {
+                    self.install = Install::Idle;
+                    let waiting = |e: &&Entry| e.unfetched() && e.state == State::Waiting;
+                    let waiting: Vec<usize> = self.entries.iter().filter(waiting).map(|e| e.id).collect();
+                    match result {
+                        Ok(downloader) => {
+                            self.downloader = downloader;
+                            waiting.into_iter().for_each(|id| self.fetch(id));
+                        }
+                        Err(why) => {
+                            for id in waiting {
+                                self.change(id, |e| e.state = State::Failed(format!("couldn't get yt-dlp: {why}")));
+                            }
+                        }
                     }
-                    self.install = Install::Failed(why);
                 }
-                Event::Listed(id, Ok(tracks)) => self.expand(id, tracks, pack),
-                Event::Retrying(id, attempt) => self.with(id, |e| e.state = State::Retrying(attempt)),
-                Event::Fetching(id) => self.with(id, |e| e.state = State::Fetching),
-                Event::Fetched(id, Ok((source, tags))) => self.with(id, |e| {
-                    (e.source, e.tags, e.state) = (source, *tags, State::Ready);
-                    new.push(id);
+                Event::Listed(id, Ok(tracks)) => self.expand(id, tracks),
+                Event::Known(id, song) => self.change(id, |e| {
+                    (e.source.tags.title, e.source.tags.artist) = (song.title.clone(), song.artist.clone());
+                    if let Some(recipe) = &mut e.recipe {
+                        recipe.song = Some(song);
+                    }
                 }),
+                // Whatever was stopped stays that way.
+                Event::Retrying(id, attempt) => self.change_busy(id, |e| e.state = State::Retrying(attempt)),
+                Event::Fetching(id) => self.change_busy(id, |e| e.state = State::Fetching),
+                Event::There(id, home) => {
+                    self.changed.extend(home.parent().map(Path::to_path_buf));
+                    self.change_busy(id, |e| (e.home, e.state) = (Some(home), State::AlreadyThere));
+                }
+                Event::Fetched(id, Ok((file, mut tags))) => {
+                    self.change_busy(id, |e| {
+                        if e.recipe.is_some() {
+                            // What it's called is settled.
+                            std::mem::swap(&mut tags.title, &mut e.source.tags.title);
+                            std::mem::swap(&mut tags.artist, &mut e.source.tags.artist);
+                        } else {
+                            prepare(&mut e.settings);
+                        }
+                        (e.source, e.state) = (Source { audio: vec![file], tags: *tags }, State::Ready);
+                    });
+                    if self.entry(id).is_some_and(|e| e.state == State::Ready) {
+                        self.make(id);
+                    }
+                }
                 Event::Listed(id, Err(why)) | Event::Fetched(id, Err(why)) => {
-                    self.with(id, |e| e.state = State::Failed(why));
+                    self.change_busy(id, |e| e.state = State::Failed(why));
                 }
-                Event::Started(id) => self.with(id, |e| e.state = State::Working),
-                Event::Finished(id, result) => self.with(id, |e| match result {
-                    Ok(Outcome::Made(made)) => (e.state, e.made) = (State::Done, Some(made)),
-                    Ok(Outcome::Kept(existing)) => e.state = State::AlreadyThere(existing),
-                    Err(why) => e.state = State::Failed(why),
-                }),
+                // It may have been too late to stop it.
+                Event::Finished(id, _, Ok(Outcome::Made(made))) => {
+                    self.changed.extend(made.folder.parent().map(Path::to_path_buf));
+                    self.change(id, |e| (e.state, e.made) = (State::Done, Some(made)));
+                }
+                Event::Working(_, stop, ..) | Event::Finished(_, stop, _) if stop.is_stopped() => {}
+                Event::Working(id, _, what, done) => self.change(id, |e| e.state = State::Working(what, done)),
+                Event::Finished(id, _, Ok(Outcome::Kept(home))) => {
+                    self.change(id, |e| (e.home, e.state) = (Some(home), State::AlreadyThere));
+                }
+                Event::Finished(id, _, Err(why)) => self.change(id, |e| e.state = State::Failed(why)),
+                Event::Opened(folder, result) => self.make_again(folder, result),
             }
         }
-        new
     }
 
-    /// Links that were added before there was a downloader.
-    fn held(&self) -> Vec<usize> {
-        let held = |e: &&Entry| {
-            e.unfetched() && e.state == State::Waiting && e.link.as_ref().is_some_and(|l| l.place != Place::Chosen)
+    fn change_busy(&mut self, id: usize, change: impl FnOnce(&mut Entry)) {
+        self.change(id, |e| {
+            if e.busy() {
+                change(e);
+            }
+        });
+    }
+
+    /// Try one that failed again.
+    pub fn retry(&mut self, id: usize) {
+        if !self.working() {
+            self.batch = id;
+        }
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id && e.failed()) else { return };
+        (entry.alive, entry.stop) = (Arc::new(()), Stop::default());
+        if entry.recipe.is_some() {
+            // The music may have been the wrong one.
+            entry.source.audio.clear();
+        }
+        if entry.unfetched() { self.fetch(id) } else { self.make(id) }
+    }
+
+    /// Use this music for a shared song.
+    pub fn give(&mut self, id: usize, file: PathBuf) {
+        if !self.working() {
+            self.batch = id;
+        }
+        self.change(id, |e| {
+            let named = std::mem::take(&mut e.source.tags);
+            let tags = Tags { title: named.title, artist: named.artist, ..Tags::read(&file) };
+            (e.source, e.stop) = (Source { audio: vec![file], tags }, Stop::default());
+        });
+        self.make(id);
+    }
+
+    /// Make a song, or put it together.
+    fn make(&mut self, id: usize) {
+        let held = self.held;
+        let Some((jobs, quick)) = self.jobs.clone() else { return };
+        self.change(id, |e| {
+            if held && e.recipe.is_none() {
+                e.state = State::Ready;
+                return;
+            }
+            e.state = State::Waiting;
+            let _ = if e.recipe.is_some() { quick } else { jobs }.send(Job {
+                id,
+                source: e.source.clone(),
+                mix: e.mix.clone(),
+                settings: e.settings.clone(),
+                recipe: e.recipe.clone(),
+                home: e.home.clone(),
+                replace: e.replace,
+                stop: e.stop.clone(),
+            });
+        });
+    }
+
+    /// Make finished songs again with what they were made with.
+    pub fn remake(&mut self, folders: Vec<PathBuf>) {
+        self.make_way();
+        let (report, wake) = (self.report.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            for folder in folders {
+                let song = maker::reopen(&folder).map(Box::new).map_err(|e| format!("{e:#}"));
+                let _ = report.send(Event::Opened(folder, song));
+                wake();
+            }
+        });
+    }
+
+    /// Make a finished song again like this.
+    pub fn make_again(&mut self, folder: PathBuf, song: Result<Box<(Source, Settings)>, String>) {
+        self.entries.retain(|e| e.busy() || e.folder() != Some(&folder));
+        let Some(mix) = folder.parent().filter(|_| !self.entries.iter().any(|e| e.folder() == Some(&folder))) else {
+            return;
         };
-        self.entries.iter().filter(held).map(|e| e.id).collect()
+        let title = || folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let (source, settings, why) = match song {
+            Ok(song) => (song.0, song.1, None),
+            Err(why) => {
+                let tags = Tags { title: title(), ..Default::default() };
+                (Source { audio: vec![folder.clone()], tags }, Settings::default(), Some(why))
+            }
+        };
+        let id = self.push(mix, source, None, settings);
+        self.change(id, |e| (e.home, e.replace) = (Some(folder.clone()), true));
+        match why {
+            Some(why) => self.change(id, |e| e.state = State::Failed(why)),
+            None => self.make(id),
+        }
     }
 
-    /// Try everything that failed again.
-    pub fn retry(&mut self, pack: &Path) {
-        let failed = |e: &&Entry| matches!(e.state, State::Failed(_));
-        let ids: Vec<usize> = self.entries.iter().filter(failed).map(|e| e.id).collect();
-        ids.into_iter().for_each(|id| self.make(id, pack, false));
+    /// A mix is called something else from now on.
+    pub fn rename(&mut self, from: &Path, to: &Path) {
+        self.entries.retain(|e| e.mix != from || (e.failed() && e.home.is_none()));
+        self.entries.iter_mut().filter(|e| e.mix == from).for_each(|e| e.mix = to.to_path_buf());
     }
 
-    /// What isn't finished, to go on with next time. Only songs whose mix is settled.
+    /// Is anything going on in this mix?
+    pub fn busy_in(&self, mix: &Path) -> bool {
+        self.entries.iter().any(|e| e.unfinished() && (e.mix == mix || e.folder().and_then(Path::parent) == Some(mix)))
+    }
+
+    pub fn sum(&self) -> Sum {
+        let batch = || self.entries.iter().filter(|e| e.id >= self.batch);
+        let all = batch().count();
+        Sum {
+            all,
+            settled: batch().filter(|e| !e.unfinished()).count(),
+            done: batch().map(Entry::done).sum::<f32>() / all.max(1) as f32,
+        }
+    }
+
+    /// What isn't finished, to go on with next time.
     pub fn unfinished(&self) -> String {
         let plain = |text: &str| text.replace(['\t', '\n', '\r'], " ");
         let mut lines = String::new();
-        for entry in self.entries.iter().filter(|e| e.busy() || e.state == State::Ready) {
-            let line = match (&entry.link, &entry.goes) {
-                (Some(Link { url, is_song: false, place: Place::Sorted(songs), .. }), _) => {
-                    format!("link\t{url}\t{}", songs.display())
+        for entry in self.entries.iter().filter(|e| e.unfinished() && !e.replace) {
+            let mix = entry.mix.display();
+            let from = entry.recipe.as_ref().map(|r| r.from.as_ref());
+            lines += &match (from, &entry.link) {
+                (Some(Some((listing, item))), _) => format!("repo\t{}\t{}\t{mix}\n", listing.repo.id(), item.path),
+                (Some(None), _) => continue,
+                (None, Some(Link { url, is_song: false, own_mix })) => {
+                    format!("{}\t{url}\t{mix}\n", if *own_mix { "playlist" } else { "list" })
                 }
-                (Some(Link { url, is_song: true, .. }), Some(mix)) => {
-                    let (title, artist) = (plain(&entry.tags.title), plain(&entry.tags.artist));
-                    format!("song\t{url}\t{}\t{title}\t{artist}", mix.display())
+                (None, Some(Link { url, is_song: true, .. })) => {
+                    let (title, artist) = (plain(&entry.source.tags.title), plain(&entry.source.tags.artist));
+                    format!("song\t{url}\t{mix}\t{title}\t{artist}\n")
                 }
-                (None, Some(mix)) if !entry.unfetched() => {
-                    format!("file\t{}\t{}", entry.source.display(), mix.display())
-                }
-                _ => continue,
+                (None, None) => match maker::came_from(&entry.source) {
+                    Some(path) => format!("file\t{}\t{mix}\n", path.display()),
+                    None => continue,
+                },
             };
-            lines += &line;
-            lines.push('\n');
         }
         lines
     }
 
     /// Go on with what `unfinished` noted down.
-    pub fn resume(&mut self, lines: &str) {
+    pub fn resume(&mut self, lines: &str, repos: &[Arc<Listing>]) {
         for line in lines.lines() {
             match line.split('\t').collect::<Vec<_>>()[..] {
-                ["link", url, songs] => self.add_link(url, Place::Sorted(songs.into())),
-                ["song", url, mix, title, artist] if self.make_room(url, Some(Path::new(mix))) => {
-                    let link =
-                        Link { url: url.into(), is_song: true, place: Place::In(mix.into()), alive: Arc::new(()) };
+                ["list", url, mix] => self.add_link(url, Path::new(mix)),
+                ["playlist", url, mix] => self.look_up(url, Path::new(mix), true),
+                // From older versions.
+                ["link", url, songs] => self.add_playlist(url, Path::new(songs)),
+                ["song", url, mix, title, artist] if self.make_room(url, Path::new(mix)) => {
                     let tags = Tags { title: title.into(), artist: artist.into(), ..Default::default() };
-                    let id = self.push(PathBuf::new(), Some(link), tags, State::Waiting);
-                    self.with(id, |e| e.goes = Some(mix.into()));
+                    let link = Link { url: url.into(), is_song: true, own_mix: false };
+                    let source = Source { audio: vec![], tags };
+                    let id = self.push(Path::new(mix), source, Some(link), Settings::default());
                     self.fetch(id);
                 }
-                ["file", path, mix] => self.add(vec![path.into()], Place::In(mix.into())),
+                ["file", path, mix] => self.add(vec![path.into()], Path::new(mix)),
+                ["repo", repo, path, mix] => {
+                    let listing = repos.iter().find(|l| l.repo.id() == repo);
+                    if let Some((listing, item)) =
+                        listing.and_then(|l| Some((l, l.items.iter().find(|i| i.path == path)?)))
+                    {
+                        self.add_shared(listing, item, Path::new(mix), None);
+                    }
+                }
                 _ => {}
             }
         }
     }
+}
 
-    fn with(&mut self, id: usize, change: impl FnOnce(&mut Entry)) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-            change(entry);
+fn halt(entry: &mut Entry) {
+    entry.stop.stop();
+    (entry.state, entry.alive) = (State::Stopped, Arc::new(()));
+}
+
+/// Closing ends the work too, instead of leaving it running unseen.
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.entries.iter().for_each(|e| e.stop.stop());
+        self.jobs = None;
+        let start = Instant::now();
+        while maker::CAN_STOP
+            && self.workers.iter().any(|w| !w.is_finished())
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
 
-    /// Make a downloaded song that was waiting to replace one. False if it wasn't.
-    pub fn finish_replacing(&mut self, id: usize) -> bool {
-        let mix = self.entries.iter_mut().find(|e| e.id == id).and_then(|e| e.replaces_in.take());
-        if let Some(pack) = &mix {
-            self.make(id, pack, true);
+/// Files as they are, and for folders with shared songs in them, those.
+fn all_files(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut all = vec![];
+    for path in paths {
+        if path.is_dir() {
+            let inside = std::fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.path());
+            let mut packs: Vec<PathBuf> = inside.filter(|p| Pack::is_pack(p)).collect();
+            packs.sort();
+            all.extend(packs);
         }
-        mix.is_some()
+        all.push(path);
     }
+    all
+}
 
-    /// Make one song. `replace` allows overwriting a song we didn't make.
-    /// A song whose download failed is downloaded again instead.
-    pub fn make(&mut self, id: usize, pack: &Path, replace: bool) {
-        let Some(pack) = self.entries.iter().find(|e| e.id == id).map(|e| e.mix(pack).to_path_buf()) else { return };
-        let pack = pack.as_path();
-        if self.entries.iter().any(|e| e.id == id && e.unfetched()) {
-            if !self.entries.iter().any(|e| e.id == id && e.busy()) {
-                if replace {
-                    self.with(id, |e| e.replaces_in = Some(pack.to_path_buf()));
-                }
-                self.fetch(id);
-            }
-            return;
-        }
-        let jobs = self.jobs.clone();
-        self.with(id, |e| {
-            if e.busy() {
-                return;
-            }
-            e.asked = Some((e.tags.clone(), e.settings.clone(), pack.to_path_buf()));
-            e.state = State::Waiting;
-            let _ = jobs.send(Job {
-                id,
-                source: e.source.clone(),
-                pack: pack.to_path_buf(),
-                tags: e.tags.clone(),
-                settings: e.settings.clone(),
-                ours: e.made.as_ref().map(|m| m.folder.clone()),
-                home: e.home.clone(),
-                replace,
-                wanted: Arc::downgrade(&e.wanted),
-            });
-        });
+fn work(job: Job, maker: &Maker, report: &Sender<Event>, wake: &(dyn Fn() + Send + Sync)) {
+    let (id, stop) = (job.id, job.stop.clone());
+    if stop.is_stopped() {
+        return;
     }
+    let tell = |event| {
+        let _ = report.send(event);
+        wake();
+    };
+    tell(Event::Working(id, stop.clone(), if job.recipe.is_some() { "adding" } else { maker::FIRST }.into(), 0.0));
+    let mut progress = |what: String, done: f32| tell(Event::Working(id, stop.clone(), what, done));
+    // One broken file must not take the whole queue down with it.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job, maker, &mut progress)))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("something went wrong inside Stepmaker")));
+    tell(Event::Finished(id, stop.clone(), result.map_err(|e| format!("{e:#}"))));
+}
 
-    /// Songs that were skipped, but could be replaced without losing anyone's work.
-    pub fn replaceable(&self) -> Vec<usize> {
-        let can = |e: &&Entry| matches!(e.state, State::AlreadyThere(existing) if existing.is_replaceable());
-        self.entries.iter().filter(can).map(|e| e.id).collect()
-    }
-
-    /// Make finished songs again, each from its own folder.
-    pub fn remake(&mut self, folders: &[PathBuf], pack: &Path, full_length: bool) {
-        for folder in folders {
-            self.entries.retain(|e| e.busy() || e.home.as_ref() != Some(folder));
-            if self.entries.iter().any(|e| e.home.as_ref() == Some(folder)) {
-                continue;
-            }
-            match reopen(folder) {
-                Ok((music, tags, mut settings)) => {
-                    settings.full_length |= full_length;
-                    let id = self.push(music, None, tags, State::Ready);
-                    self.with(id, |e| (e.home, e.settings) = (Some(folder.clone()), settings));
-                    self.make(id, pack, true);
-                }
-                Err(e) => {
-                    let title = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    self.push(
-                        folder.clone(),
-                        None,
-                        Tags { title, ..Default::default() },
-                        State::Failed(format!("{e:#}")),
-                    );
-                }
-            }
+fn run(job: Job, maker: &Maker, tell: &mut dyn FnMut(String, f32)) -> Result<Outcome> {
+    let tags = &job.source.tags;
+    let mut target = job.home.clone().unwrap_or_else(|| job.mix.join(folder_name(tags)));
+    if let (Some(link), false) = (&tags.link, target.exists()) {
+        // A playlist doesn't always name the artist. Now it's known, look again.
+        let track = Track { url: link.clone(), title: tags.title.clone(), artist: tags.artist.clone(), playlist: None };
+        if let Some((folder, _)) = Shelf::new(&job.mix).find(&track) {
+            target = folder.to_path_buf();
         }
     }
-
-    pub fn make_all(&mut self, pack: &Path) {
-        let ids: Vec<usize> = self.entries.iter().filter(|e| e.wants_making(pack)).map(|e| e.id).collect();
-        for id in ids {
-            self.make(id, pack, false);
-        }
+    if !job.replace && existing_song(&target).is_some() {
+        return Ok(Outcome::Kept(target));
     }
+    // What this very version made is easily made again.
+    let ours = existing_song(&target) == Some(Existing::Current) && job.recipe.is_none();
+    if job.replace && target.exists() && !ours {
+        back_up(&target, &backups().context("there's no home folder to keep backups in")?)?;
+    }
+    let Some(recipe) = &job.recipe else {
+        return maker(&job.source, &target, &job.settings, &job.stop, tell).map(Outcome::Made);
+    };
+    let song = recipe.song.as_ref().context("it isn't known what song this is")?;
+    let music = job.source.audio.first().context("there's no music")?;
+    song.put_together(music, tags, &target)?;
+    if let Some((listing, item)) = &recipe.from {
+        note_origin(&target, &listing.origin(item), &item.version)?;
+    }
+    Ok(Outcome::Made(Made { folder: target, missing: vec![] }))
 }
 
 /// Where replaced songs are kept.
@@ -674,372 +961,5 @@ pub fn backups() -> Option<PathBuf> {
     if cfg!(test) {
         return Some(std::env::temp_dir().join(format!("stepmaker-test-backups-{}", std::process::id())));
     }
-    backup_folder()
-}
-
-enum Outcome {
-    Made(Made),
-    /// There was a song already, and it was left alone.
-    Kept(Existing),
-}
-
-fn run(job: Job) -> Result<Outcome> {
-    let home = job.home.filter(|h| h.parent() == Some(&job.pack));
-    let mut target = home.unwrap_or_else(|| job.pack.join(folder_name(&job.tags)));
-    if let (Some(link), None, false) = (&job.tags.link, &job.ours, target.exists()) {
-        // A playlist doesn't always name the artist. Now it's known, look again.
-        let track =
-            Track { url: link.clone(), title: job.tags.title.clone(), artist: job.tags.artist.clone(), playlist: None };
-        if let Some((folder, _)) = Shelf::new(&job.pack).find(&track) {
-            target = folder.to_path_buf();
-        }
-    }
-    let ours = job.ours.as_ref() == Some(&target);
-    if let Some(existing) = existing_song(&target) {
-        if !ours && !job.replace {
-            return Ok(Outcome::Kept(existing));
-        }
-        if !ours || !existing.is_replaceable() {
-            back_up(&target, &backups().context("there's no home folder to keep backups in")?)?;
-        }
-    }
-    if let Some(old) = job.ours.filter(|old| *old != target && old.parent() == Some(&job.pack)) {
-        // Retitled since last time: move the folder instead of leaving two.
-        if old.exists() && !target.exists() {
-            std::fs::rename(&old, &target).with_context(|| format!("renaming {}", old.display()))?;
-        }
-    }
-    let made = make_song_in(&job.source, &target, &job.tags, &job.settings)?;
-    Ok(Outcome::Made(Made {
-        folder: made.folder,
-        bpm: made.song.grid.bpm,
-        tempo: made.song.tempo,
-        seconds: made.seconds,
-        cut_from: made.cut.map(|(_, seconds)| seconds),
-        charts: made.charts.iter().map(|c| (c.difficulty, c.level, c.steps())).collect(),
-    }))
-}
-
-fn find_songs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut found = vec![];
-    for path in paths {
-        if path.is_dir() {
-            let mut inside: Vec<PathBuf> =
-                std::fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.path()).collect();
-            // A folder with a chart in it is a finished song, not music to chart.
-            if inside.iter().any(|f| f.extension().is_some_and(|e| e == "sm" || e == "ssc")) {
-                continue;
-            }
-            inside.sort();
-            found.extend(find_songs(inside));
-        } else if is_audio(&path) {
-            found.push(path);
-        }
-    }
-    found
-}
-
-#[cfg(test)]
-pub mod tests {
-    use super::*;
-    use stepmaker::{Audio, Speed};
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("stepmaker-queue-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// Twenty seconds of clicks at 120 BPM.
-    fn write_song(path: &Path) {
-        let mut left = vec![0f32; 44_100 * 20];
-        for beat in 0..38 {
-            for i in 0..2000 {
-                left[22_050 * beat + 4410 + i] = (i as f32 * 0.09).sin() * (-(i as f32) / 400.0).exp();
-            }
-        }
-        Audio { rate: 44_100, right: left.clone(), left }.write_ogg(path).unwrap();
-    }
-
-    fn wait(queue: &mut Queue, done: impl Fn(&Queue) -> bool) {
-        let start = Instant::now();
-        while !done(queue) {
-            assert!(start.elapsed() < Duration::from_secs(30), "timed out");
-            std::thread::sleep(Duration::from_millis(10));
-            queue.update(None);
-        }
-    }
-
-    fn idle(queue: &Queue) -> bool {
-        queue.entries.iter().all(|e| !e.busy())
-    }
-
-    /// Stands in for yt-dlp: a playlist of a good song, a missing one and another good one.
-    #[cfg(unix)]
-    pub fn fake_downloader(dir: &Path) -> Downloader {
-        use std::os::unix::fs::PermissionsExt;
-        write_song(&dir.join("music.ogg"));
-        image::RgbImage::from_pixel(320, 180, image::Rgb([200, 60, 60])).save(dir.join("thumbnail.png")).unwrap();
-        let script = r#"#!/bin/sh
-here=$(dirname "$0")
-for last; do :; done
-case "$*" in
-*--flat-playlist*)
-  case $last in
-  *nothing*) echo "ERROR: no such playlist" >&2; exit 1 ;;
-  esac
-  for n in 1 2 3; do echo "{\"webpage_url\": \"https://example.com/$n\", \"title\": \"Band - Song $n\", \"playlist_title\": \"Pop/Punk\"}"; done
-  exit ;;
-esac
-echo "$last" >> "$here/fetched"
-if [ "$last" = https://example.com/2 ] && [ ! -e "$here/fixed" ]; then
-  echo "ERROR: Video unavailable" >&2; exit 1
-fi
-if [ -e "$here/refusals" ]; then
-  left=$(cat "$here/refusals")
-  if [ "$left" -gt 0 ]; then
-    echo $((left - 1)) > "$here/refusals"
-    echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2; exit 1
-  fi
-fi
-while [ "$1" != --output ]; do shift; done
-cp "$here/music.ogg" "$(dirname "$2")/audio.ogg"
-cp "$here/thumbnail.png" "$(dirname "$2")/audio.png"
-echo "{\"title\": \"Band - Song ${last##*/} (Official Video)\"}"
-"#;
-        let program = dir.join("yt-dlp");
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Downloader::with_program(program)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn gets_songs_from_links() {
-        let dir = scratch("links");
-        let pack = dir.join("Songs/Web");
-        let mut queue = Queue::with_downloader(fake_downloader(&dir), || {});
-        let link = "https://example.com/playlist";
-        queue.add_link(link, Place::Chosen);
-        queue.add_link(link, Place::Chosen);
-        assert_eq!(queue.entries.len(), 1, "the same link was added twice");
-        wait(&mut queue, |q| q.entries.len() == 3 && idle(q));
-        let states: Vec<State> = queue.entries.iter().map(|e| e.state.clone()).collect();
-        assert_eq!(states, [State::Ready, State::Failed("Video unavailable".into()), State::Ready]);
-        assert_eq!((queue.entries[2].tags.artist.as_str(), queue.entries[2].tags.title.as_str()), ("Band", "Song 3"));
-
-        queue.make_all(&pack);
-        wait(&mut queue, idle);
-        assert!(pack.join("Band - Song 1/song.sm").exists() && pack.join("Band - Song 3/song.ogg").exists());
-        assert!(!pack.join("Band - Song 2").exists());
-        let sm = std::fs::read_to_string(pack.join("Band - Song 1/song.sm")).unwrap();
-        assert!(sm.contains("#BANNER:banner.jpg;") && sm.contains("#BACKGROUND:background.jpg;"));
-        assert_eq!(image::image_dimensions(pack.join("Band - Song 1/banner.jpg")).unwrap(), (1024, 320));
-
-        // Adding the playlist again only gets what failed.
-        std::fs::write(dir.join("fixed"), "").unwrap();
-        queue.add_link(link, Place::Chosen);
-        wait(&mut queue, |q| q.entries.len() == 3 && idle(q));
-        assert!(queue.entries.iter().all(|e| !e.unfetched()));
-        assert_eq!(std::fs::read_to_string(dir.join("fetched")).unwrap().lines().count(), 4);
-
-        // A song the list didn't name well is still recognised once it's downloaded.
-        let job = |link: Option<&str>| Job {
-            id: 0,
-            source: dir.join("music.ogg"),
-            pack: pack.clone(),
-            tags: Tags {
-                title: "Song 1 (Album Version)".into(),
-                artist: "Band".into(),
-                link: link.map(String::from),
-                ..Default::default()
-            },
-            settings: Settings::default(),
-            ours: None,
-            home: None,
-            replace: false,
-            wanted: Weak::new(),
-        };
-        assert!(matches!(run(job(Some("https://example.com/new"))).unwrap(), Outcome::Kept(Existing::Current)));
-        assert!(!pack.join("Band - Song 1 (Album Version)").exists());
-
-        // Another time, the list is checked against the mix before downloading.
-        // Song 2 was never made, and a song known by its link may be renamed.
-        std::fs::rename(pack.join("Band - Song 3"), pack.join("My favourite")).unwrap();
-        let sm = std::fs::read_to_string(pack.join("My favourite/song.sm")).unwrap();
-        std::fs::remove_file(dir.join("fetched")).unwrap();
-        let mut later = Queue::with_downloader(fake_downloader(&dir), || {});
-        later.add_link(link, Place::Chosen);
-        let start = Instant::now();
-        while later.entries.len() != 3 || !idle(&later) {
-            assert!(start.elapsed() < Duration::from_secs(30), "stuck");
-            later.update(Some(&pack));
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let there = State::AlreadyThere(Existing::Current);
-        let states: Vec<State> = later.entries.iter().map(|e| e.state.clone()).collect();
-        assert_eq!(states, [there.clone(), State::Ready, there]);
-        let fetched = || std::fs::read_to_string(dir.join("fetched")).unwrap();
-        assert_eq!(fetched().lines().collect::<Vec<_>>(), ["https://example.com/2"]);
-        // Replacing downloads just those, and keeps each in its own folder.
-        for id in later.replaceable() {
-            later.make(id, &pack, true);
-        }
-        let start = Instant::now();
-        while later.entries.iter().filter(|e| e.state == State::Done).count() != 2 {
-            assert!(start.elapsed() < Duration::from_secs(60), "stuck");
-            for id in later.update(Some(&pack)) {
-                assert!(later.finish_replacing(id));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(fetched().lines().count(), 3);
-        assert!(pack.join("My favourite/song.sm").exists() && !pack.join("Band - Song 3").exists());
-        assert_eq!(std::fs::read_to_string(pack.join("My favourite/song.sm")).unwrap(), sm);
-        drop(later);
-
-        queue.add_link("https://example.com/nothing", Place::Chosen);
-        wait(&mut queue, idle);
-        assert_eq!(queue.entries[3].state, State::Failed("no such playlist".into()));
-
-        // Closing the app deletes the downloads.
-        let download = queue.entries[0].source.clone();
-        assert!(download.exists());
-        drop(queue);
-        assert!(!download.exists());
-
-        let mut stopped = Queue::with_downloader(fake_downloader(&dir), || {});
-        stopped.add_link(link, Place::Chosen);
-        stopped.stop_downloads();
-        std::thread::sleep(Duration::from_millis(300));
-        stopped.update(None);
-        assert!(stopped.entries.is_empty(), "a stopped link came back");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn keeps_trying_when_refused() {
-        let dir = scratch("refused");
-        std::fs::write(dir.join("fixed"), "").unwrap();
-        let tries = || std::fs::read_to_string(dir.join("fetched")).unwrap().lines().count();
-
-        // Turned away often, spread over three songs: all arrive in the end.
-        std::fs::write(dir.join("refusals"), "15").unwrap();
-        let mut queue = Queue::with_downloader(fake_downloader(&dir), || {});
-        queue.add_link("https://example.com/playlist", Place::Chosen);
-        wait(&mut queue, |q| q.entries.len() == 3 && idle(q));
-        assert!(queue.entries.iter().all(|e| e.state == State::Ready), "a song was given up on");
-        assert_eq!(tries(), 18);
-        let first: Vec<String> =
-            std::fs::read_to_string(dir.join("fetched")).unwrap().lines().take(3).map(String::from).collect();
-        assert_eq!(
-            first.len(),
-            first.iter().collect::<std::collections::HashSet<_>>().len(),
-            "one song held up the rest"
-        );
-
-        // Never let in: it stops, and says why.
-        std::fs::write(dir.join("refusals"), "9999").unwrap();
-        std::fs::remove_file(dir.join("fetched")).unwrap();
-        let mut queue = Queue::with_downloader(fake_downloader(&dir), || {});
-        queue.add_link("https://example.com/playlist", Place::Chosen);
-        wait(&mut queue, |q| q.entries.len() == 3 && idle(q));
-        assert!(queue.entries.iter().all(|e| matches!(&e.state, State::Failed(why) if why.contains("403"))));
-        assert_eq!(tries(), 3 * TRIES as usize);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn makes_edits_and_protects_songs() {
-        let dir = scratch("flow");
-        let (music, pack) = (dir.join("music"), dir.join("Songs/My Mix"));
-        std::fs::create_dir_all(music.join("more")).unwrap();
-        write_song(&music.join("Band - One.ogg"));
-        write_song(&music.join("more/Band - Two.ogg"));
-        std::fs::write(music.join("Band - Broken.mp3"), "not music").unwrap();
-        std::fs::write(music.join("notes.txt"), "ignored").unwrap();
-
-        let mut queue = Queue::new(|| {});
-        queue.add(vec![music.clone()], Place::Chosen);
-        wait(&mut queue, |q| q.entries.len() == 3);
-        queue.add(vec![music.clone()], Place::Chosen);
-        std::thread::sleep(Duration::from_millis(200));
-        queue.update(None);
-        assert_eq!(queue.entries.len(), 3, "the same files were added twice");
-
-        queue.make_all(&pack);
-        wait(&mut queue, idle);
-        let at = |q: &Queue, title: &str| q.entries.iter().position(|e| e.tags.title == title).unwrap();
-        assert!(matches!(queue.entries[at(&queue, "Broken")].state, State::Failed(_)));
-        let one = at(&queue, "One");
-        assert_eq!(queue.entries[one].state, State::Done);
-        assert_eq!(queue.entries[one].made.as_ref().unwrap().bpm, 120.0);
-        assert!(!queue.entries[one].wants_making(&pack));
-
-        // Retitling and changing speed moves the folder instead of leaving two.
-        queue.entries[one].tags.title = "Uno".into();
-        queue.entries[one].settings.speed = Speed::Half;
-        assert!(queue.entries[one].wants_making(&pack));
-        let id = queue.entries[one].id;
-        queue.make(id, &pack, false);
-        wait(&mut queue, idle);
-        assert_eq!(queue.entries[one].made.as_ref().unwrap().bpm, 60.0);
-        assert!(pack.join("Band - Uno/song.sm").exists() && !pack.join("Band - One").exists());
-
-        // Finished songs aren't picked up as new music.
-        assert!(find_songs(vec![pack.clone()]).is_empty());
-
-        // A fresh session must not overwrite what's already in the mix.
-        let mut later = Queue::new(|| {});
-        later.add(vec![music.join("more")], Place::Chosen);
-        wait(&mut later, |q| q.entries.len() == 1);
-        std::fs::write(pack.join("Band - Two/song.sm"), "edited by hand").unwrap();
-        let read = || std::fs::read_to_string(pack.join("Band - Two/song.sm")).unwrap();
-        later.make_all(&pack);
-        wait(&mut later, idle);
-        assert_eq!(
-            (later.entries[0].state.clone(), read().as_str()),
-            (State::AlreadyThere(Existing::Edited), "edited by hand")
-        );
-        assert!(later.replaceable().is_empty(), "an edited song was offered for replacing");
-        assert!(!later.entries[0].wants_making(&pack));
-        let id = later.entries[0].id;
-        later.make(id, &pack, true);
-        wait(&mut later, idle);
-        assert_eq!(later.entries[0].state, State::Done);
-        assert!(read().contains("#TITLE:Two;"));
-        let saved: Vec<PathBuf> = std::fs::read_dir(backups().unwrap().join("My Mix"))
-            .unwrap()
-            .map(|e| e.unwrap().path().join("song.sm"))
-            .filter(|p| std::fs::read_to_string(p).unwrap() == "edited by hand")
-            .collect();
-        assert_eq!(saved.len(), 1, "the edited steps weren't backed up");
-
-        // One we made ourselves is offered.
-        let mut again = Queue::new(|| {});
-        again.add(vec![music.join("more")], Place::Chosen);
-        wait(&mut again, |q| q.entries.len() == 1);
-        again.make_all(&pack);
-        wait(&mut again, idle);
-        assert_eq!(again.replaceable(), [again.entries[0].id]);
-
-        // A whole mix can be made again from its own folders, keeping fixes and art.
-        let uno = pack.join("Band - Uno");
-        let sm = std::fs::read_to_string(uno.join("song.sm")).unwrap();
-        std::fs::write(uno.join("art.png"), "art").unwrap();
-        std::fs::write(uno.join("song.sm"), sm.replace("#BANNER:;", "#BANNER:art.png;")).unwrap();
-        let music = std::fs::read(uno.join("song.ogg")).unwrap();
-        let mut remade = Queue::new(|| {});
-        remade.remake(std::slice::from_ref(&uno), &pack, false);
-        wait(&mut remade, idle);
-        assert_eq!(remade.entries[0].state, State::Done);
-        assert_eq!(remade.entries[0].made.as_ref().unwrap().bpm, 60.0, "its corrected speed was lost");
-        assert!(std::fs::read_to_string(uno.join("song.sm")).unwrap().contains("#BANNER:art.png;"));
-        assert_eq!(std::fs::read(uno.join("song.ogg")).unwrap(), music, "the music was squeezed again");
-        assert_eq!(existing_song(&uno), Some(Existing::Current));
-        let _ = std::fs::remove_dir_all(backups().unwrap().join("My Mix"));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
+    stepmaker::backup_folder()
 }

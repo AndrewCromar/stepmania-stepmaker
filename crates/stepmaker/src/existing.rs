@@ -183,6 +183,67 @@ pub(crate) fn mark_shared(folder: &Path, chart: &str, link: Option<&str>) -> Res
     write(&folder.join(MARKER), format!("{notes:#}\n").as_bytes())
 }
 
+/// Change what a finished song is called, and when its arrows come. Its steps stay as they are.
+pub fn edit(folder: &Path, tags: &Tags, nudge_ms: f64) -> Result<()> {
+    let sm = folder.join("song.sm");
+    let before = std::fs::read(&sm).with_context(|| format!("reading {}", sm.display()))?;
+    let mut marker = marker(folder).unwrap_or_else(|| json!({}));
+    let later = (nudge_ms - marker["nudge_ms"].as_f64().unwrap_or(0.0)) / 1000.0;
+    let artist = if tags.artist.is_empty() { "Unknown artist" } else { &tags.artist };
+    let change = |chart: &[u8]| {
+        let mut chart = String::from_utf8_lossy(chart).into_owned();
+        for (key, value) in [("TITLE", tags.title.as_str()), ("ARTIST", artist), ("GENRE", &tags.genre)] {
+            chart = with_field(&chart, key, &crate::sm::escape(value));
+        }
+        if later != 0.0 {
+            // A song saved by the game's editor can have one for each level, too.
+            let move_it = |line: &str| {
+                let old: f64 = line.strip_prefix("#OFFSET:")?.trim_end().strip_suffix(';')?.trim().parse().ok()?;
+                Some(format!("#OFFSET:{:.6};\n", old - later))
+            };
+            chart = chart.split_inclusive('\n').map(|l| move_it(l).unwrap_or_else(|| l.into())).collect();
+        }
+        chart
+    };
+    let after = change(&before);
+    let ssc = folder.join("song.ssc");
+    if let Ok(edited) = std::fs::read(&ssc) {
+        write(&ssc, change(&edited).as_bytes())?;
+    }
+    // Steps that somebody changed must still look changed afterwards.
+    if marker["chart"] == json!(fingerprint(&before)) {
+        marker["chart"] = fingerprint(after.as_bytes()).into();
+    }
+    marker["nudge_ms"] = nudge_ms.into();
+    write(&sm, after.as_bytes())?;
+    if folder.join(MARKER).exists() {
+        write(&folder.join(MARKER), format!("{marker:#}\n").as_bytes())?;
+    }
+    crate::game::forget(folder);
+    Ok(())
+}
+
+/// A chart with another value for `#KEY:value;`.
+fn with_field(chart: &str, key: &str, value: &str) -> String {
+    let start = format!("#{key}:");
+    let line = format!("{start}{value};\n");
+    let at = chart.split_inclusive('\n').position(|l| l.trim_start_matches('\u{feff}').starts_with(&start));
+    match at {
+        Some(at) => {
+            let lines = chart.split_inclusive('\n').enumerate();
+            lines.map(|(i, l)| if i == at { line.as_str() } else { l }).collect()
+        }
+        None => line + chart.trim_start_matches('\u{feff}'),
+    }
+}
+
+/// Note down where in a repository a song is from, and which version of it this is.
+pub fn note_origin(folder: &Path, origin: &str, version: &str) -> Result<()> {
+    let mut marker = marker(folder).context("there are no notes about this song")?;
+    (marker["origin"], marker["origin_version"]) = (origin.into(), version.into());
+    write(&folder.join(MARKER), format!("{marker:#}\n").as_bytes())
+}
+
 /// Put a new file in place, rather than changing one that a backup may share.
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     let new = path.with_extension("new");
@@ -260,6 +321,28 @@ mod tests {
         put("song.ssc", "saved by the game's editor");
         assert_eq!(existing_song(&song), Some(Existing::Edited));
         assert_eq!(songs_in(&dir.path().join("Mix")).len(), 1);
+    }
+
+    #[test]
+    fn details_can_change_without_the_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path();
+        let chart = "#TITLE:Old;\n#ARTIST:Band;\n#GENRE:;\n#CREDIT:stepmania-stepmaker;\n#OFFSET:-0.100000;\n#NOTES:\n1000\n;\n";
+        std::fs::write(song.join("song.sm"), chart).unwrap();
+        std::fs::write(song.join("song.ogg"), "").unwrap();
+        mark(song, chart, &Settings { nudge_ms: 10.0, ..Default::default() }, Speed::AsDetected, None).unwrap();
+        let tags = Tags { title: "New: one".into(), artist: String::new(), genre: "Punk".into(), ..Default::default() };
+        edit(song, &tags, 30.0).unwrap();
+        let after = std::fs::read_to_string(song.join("song.sm")).unwrap();
+        let expected = "#TITLE:New\\: one;\n#ARTIST:Unknown artist;\n#GENRE:Punk;\n#CREDIT:stepmania-stepmaker;\n#OFFSET:-0.120000;\n#NOTES:\n1000\n;\n";
+        assert_eq!(after, expected);
+        assert_eq!(existing_song(song), Some(Existing::Current), "it mustn't count as edited by hand");
+        note_origin(song, "a/b/c.steppack", "1").unwrap();
+        assert_eq!(marker(song).unwrap()["nudge_ms"], 30.0);
+        // Steps somebody changed stay recognised as theirs.
+        std::fs::write(song.join("song.sm"), after.replace("1000", "0001")).unwrap();
+        edit(song, &tags, 0.0).unwrap();
+        assert_eq!(existing_song(song), Some(Existing::Edited));
     }
 
     #[test]

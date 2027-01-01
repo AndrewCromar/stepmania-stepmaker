@@ -23,8 +23,8 @@ Download the newest version from [Releases](https://github.com/AndrewCromar/step
 | Linux | `linux.tar.gz` | Unpack it and run `./install.sh` |
 
 Stepmaker is then in your start menu or Applications, and offers new versions when
-they come out. It asks GitHub for them each time it opens. **Versions…** in the advanced
-window lists them all, and can offer test versions too. None of this needs an
+they come out. It asks GitHub for them each time it opens. The **Versions** tab in the
+settings lists them all, and can offer test versions too. None of this needs an
 administrator password on Windows or Linux.
 
 To use it without installing, get `windows.zip` or `linux.tar.gz`, unpack it and open
@@ -39,17 +39,32 @@ The programs aren't signed. If Windows warns you, choose **More info**, then
 
 ## Use
 
-1. Paste a link to a song, album or playlist, or drop in songs or folders. You can do
-   something else: a notification says when it's all done.
-2. Restart the game.
+1. Press **+** next to **My mixes** and give the mix a name, or paste a link to a playlist to make one from it. It's
+   the group you'll see in the game.
+2. Press **Add songs**. Paste links, or drop in music, folders and `.steppack` files. You can do something else
+   while they're made: a notification says when they're all done.
+3. Restart the game.
 
-Stepmaker finds the game's `Songs` folder by itself. If it can't, choose the folder at the
-bottom. A playlist becomes a group in the game with the same name, and so does a folder. Single
-songs go in a group called `Unsorted`. If you close Stepmaker halfway, it carries on the next time.
+Stepmaker finds the game's `Songs` folder by itself. If it can't, it asks for it. You can change it in the settings.
 
-**More options** opens a window where you choose the folder songs go in yourself. It should be
-inside the game's `Songs` folder, and **its name is the group you'll see in the game**.
-**Advanced** there has every setting. It opens the way you left it.
+Click a song to change what it's called, regenerate it, share it or delete it. Hold Ctrl or Shift to pick
+several. With no song picked, the right side is about the whole mix: that's where you rename it, or make the
+songs of earlier versions again. What you delete goes to the trash. If you close Stepmaker halfway, it carries on
+the next time.
+
+## Songs from a repo
+
+Below your mixes are the ones in repos on GitHub. Click one, then **Add mix**, or pick just a few songs. The
+steps come from the repo and the music from each song's link, so nothing has to be made.
+
+- Songs you have already, in any mix, are green and aren't added twice.
+- If a link doesn't work any more, the song says **needs music**. Pick your own file for it.
+- When a song in the repo changes, yours says **update**. It's only replaced if you ask for it.
+
+[stepmania-steps](https://github.com/AndrewCromar/stepmania-steps) is in the list from the start. Press **+** to add another.
+
+To make a repo of your own, press **Share…** on a mix and save it in the repo's folder. Each mix is a folder,
+with a `.steppack` file for every song.
 
 ### From a link
 
@@ -59,11 +74,10 @@ Each song is downloaded, then made like any other.
   the official one and keeps it up to date.
   If you installed it yourself, update it when links stop working.
 - The video's picture becomes a banner and background that fit the game's wide layout.
-- Songs the mix already has are found by their link or name and aren't downloaded again,
-  unless you choose to replace them.
+- Songs the mix already has are found by their link or name and aren't downloaded again.
 - A playlist link adds every song in it. A link to one song in a playlist adds only that song.
 - Sites sometimes refuse a download for no clear reason, so each song gets up to 10 tries.
-  To retry songs that still failed, press **Try again** or paste the same link again.
+  To retry songs that still failed, press **Try again**.
 - Live streams and anything over an hour are skipped.
 - Downloads are deleted when you close the app. The finished song keeps its own copy of the music.
 - Only use links to music you have permission to download.
@@ -73,7 +87,7 @@ MP3, OGG, FLAC, WAV and M4A work as they are. Opus and WMA need
 
 Songs over 2:30 are shortened to about 2 minutes. Where possible it skips from one
 part to a later one that sounds the same, so the song keeps its intro and ending;
-otherwise it fades out after a section. Tick **Full length** in **Advanced** to turn
+otherwise it fades out after a section. Tick **Full length** in the settings to turn
 that off.
 
 Title, artist, genre and cover art come from the file's tags. If there are
@@ -81,27 +95,24 @@ none, a name like `Artist - Title.mp3` works too.
 
 ## Fixing a song
 
-Press **Advanced** before adding the song, or select it there afterwards.
-Change what's wrong, then press **Make again**.
+Click the song, change what's wrong, then press **Save** or **Regenerate**.
 
 | Problem | Try |
 |---|---|
 | Arrows crawl or fly, but land on the beat | Speed: **Double** or **Half** |
-| Every arrow is early or late by the same amount | **Later** or **Earlier** |
-| Measures start on the wrong beat | **+1**, **+2** or **+3 beats** |
+| Every arrow is early or late by the same amount | Arrows earlier or later |
+| Measures start on the wrong beat | Beat starts: **+1**, **+2** or **+3** |
 
 If *every* song is off by the same amount, it's probably audio delay. Fix that
 in the game's settings instead.
 
 ## Replacing songs
 
-Songs that are already in the output folder are skipped, and a button offers to
-replace them. To give a whole mix the newest steps, press **Update mix…** in
-**Advanced**. That only needs the finished songs, not the files you made them from.
+**Regenerate** makes a song again from what's in its folder, so it doesn't need the file you made it from.
+**Update old songs** does that for everything in a mix that an earlier version made.
 
-Songs whose steps you edited, or that somebody else made, are only replaced if
-you pick them yourself. The old version is always kept as a backup: **Open
-backups** is in the same window. To undo, copy a folder back into the mix.
+If somebody changed the steps by hand, Stepmaker asks first. The old version is kept as a backup in
+`stepmania-stepmaker/backups`, where your system keeps the data of apps.
 
 The game keeps its own copy of each song's details, so Stepmaker clears that copy when
 it changes a song. If the game was open, restart it to see the new version.
@@ -113,8 +124,8 @@ The download also has `stepmaker`, which does the same without a window:
 ```bash
 stepmaker ~/Music/road-trip -o "Road Trip"
 stepmaker "https://example.com/playlist" -o "Road Trip"
-stepmaker --share road-trip.steppack "Road Trip"
-stepmaker road-trip.steppack -o Songs --music ~/Music
+stepmaker --share "to share/Road Trip" "Road Trip"
+stepmaker song.steppack -o Songs --music ~/Music
 ```
 
 Run `stepmaker --help` for all the options.
@@ -130,11 +141,8 @@ Run `stepmaker --help` for all the options.
 
 ## Sharing songs
 
-**Share…** saves a mix, or some of its songs, as one small `.steppack` file to send to people. It has the
-steps, but not the music or pictures.
-
-To add one, drop it on the window. Then choose the folder with your music, or get the songs from their
-links. Nothing has to be made again, so it takes seconds.
+**Share…** saves each song as a small `.steppack` file to send to people. It has the steps, but not the music
+or pictures. To add one, drop it on the window.
 
 - It listens for the right recording, so file names don't have to match exactly.
 - If your file starts earlier or later, the music is moved to fit the steps. A different version, like
