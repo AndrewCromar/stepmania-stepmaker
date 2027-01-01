@@ -23,8 +23,11 @@ const LOWEST: f64 = 200.0;
 const HIGHEST: f64 = 2200.0;
 /// Moments that are looked for together, about 6 seconds.
 const BLOCK: usize = 512;
-/// Two different songs disagree on about half of everything.
-const SAME: f64 = 0.33;
+/// Blocks that disagree on more than this aren't worth a look.
+const LIKELY: f64 = 0.33;
+/// Different songs disagree on a third to a half of everything, and another
+/// file of the same recording on less than a tenth.
+const SAME: f64 = 0.2;
 /// How much better another place has to fit to be worth jumping to, in bits.
 const JUMP: u32 = 500;
 /// A file that jumps around must fit better, and not jump more than once in this
@@ -168,7 +171,7 @@ impl Print {
                     })
                 });
                 let (wrong, at) = all.min()?;
-                let fits = (wrong as f64) < SAME * (block.len() * 64) as f64;
+                let fits = (wrong as f64) < LIKELY * (block.len() * 64) as f64;
                 fits.then_some(at as isize - start as isize)
             })
             .collect();
@@ -378,6 +381,17 @@ pub(crate) mod tests {
     #[test]
     fn knows_another_song() {
         assert_eq!(Print::of(&tune(40.0, 4)).find_in(&tune(40.0, 5)), None);
+        // Single tones on the same beat are as alike as songs get.
+        let beeps = |first: usize| {
+            let tone = |i: usize| {
+                let (beat, t) = (i / 11_025, (i % 11_025) as f32 / 44_100.0);
+                let pitch = first as f32 * 2f32.powf(((beat * beat * 7 + beat * first) % 24) as f32 / 12.0);
+                0.5 * (t * pitch * std::f32::consts::TAU).sin() * (-t * 8.0).exp()
+            };
+            let left: Vec<f32> = (0..44_100 * 30).map(tone).collect();
+            Audio { rate: 44_100, right: left.clone(), left }
+        };
+        assert_eq!(Print::of(&beeps(300)).find_in(&beeps(470)), None);
         // The same song a bit faster has to be refused, because the notes would drift.
         let song = tune(60.0, 7);
         let fast = Audio { rate: song.rate * 103 / 100, ..song.clone() };

@@ -3,15 +3,28 @@
 use crate::news::News;
 use crate::notify::{self, Notifier, Watch};
 use crate::queue::{Entry, Install, Place, Queue, State, UNSORTED, backups};
+use crate::share::{Add, Save, ShareWindow};
 use eframe::egui::{self, Align, Button, Color32, Layout, RichText, TextEdit, TextureHandle, vec2};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
+use stepmaker::pack::{self, Pack};
 use stepmaker::{EXTENSIONS, Existing, Settings, Speed, TRIES, Tempo, is_link, songs_in};
 
 pub const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
 pub const AMBER: Color32 = Color32::from_rgb(235, 180, 80);
 pub const RED: Color32 = Color32::from_rgb(240, 110, 110);
+
+/// What can be picked.
+const MUSIC_AND_PACKS: [&str; EXTENSIONS.len() + 1] = {
+    let mut all = [pack::EXTENSION; EXTENSIONS.len() + 1];
+    let mut i = 0;
+    while i < EXTENSIONS.len() {
+        all[i] = EXTENSIONS[i];
+        i += 1;
+    }
+    all
+};
 
 /// How much there is to see and decide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +61,8 @@ impl Update {
     fn new(pack: &Path) -> Update {
         let songs = songs_in(pack);
         let count = |kind| songs.iter().filter(|(_, k)| *k == kind).count();
-        let (current, edited, others) = (count(Existing::Current), count(Existing::Edited), count(Existing::NotOurs));
+        let (current, edited, others) =
+            (count(Existing::Current), count(Existing::Edited) + count(Existing::Shared), count(Existing::NotOurs));
         let old = songs.into_iter().filter(|(_, k)| *k == Existing::Older).map(|(folder, _)| folder).collect();
         Update { pack: pack.to_path_buf(), old, current, edited, others }
     }
@@ -81,6 +95,10 @@ pub struct App {
     /// The question about updating a mix, while it's open.
     update: Option<Update>,
     news: News,
+    /// The window about sharing songs, while it's open.
+    share: Option<ShareWindow>,
+    /// A file that isn't a pack after all, and why.
+    bad_pack: Option<String>,
     watch: Watch,
     notifier: Arc<Notifier>,
 }
@@ -112,9 +130,10 @@ impl App {
             (None, Some("yes")) => Level::Advanced,
             (None, _) => Level::Easy,
         };
+        let (packs, files): (Vec<PathBuf>, Vec<PathBuf>) = songs.into_iter().partition(|f| Pack::is_pack(f));
         let place = if level == Level::Easy { Place::Sorted(songs_folder.clone()) } else { Place::Chosen };
         if level != Level::Easy || !songs_folder.as_os_str().is_empty() {
-            queue.add(songs, place);
+            queue.add(files, place);
         }
         let mut app = App {
             queue,
@@ -130,9 +149,14 @@ impl App {
             full_length: load("full length").is_some_and(|v| v == "yes"),
             update: None,
             news,
+            share: None,
+            bad_pack: None,
             watch: Watch::default(),
             notifier: Arc::new(notify::show),
         };
+        if !packs.is_empty() {
+            app.take_files(packs);
+        }
         if app.level == Level::Easy && !app.has_folder() && !cfg!(test) {
             app.detect(&cc.egui_ctx);
         }
@@ -167,7 +191,7 @@ impl App {
     }
 
     fn pick_files(&mut self, ctx: &egui::Context) {
-        self.pick(ctx, || rfd::FileDialog::new().add_filter("Music", &EXTENSIONS).pick_files().map(Picked::Songs));
+        self.pick(ctx, || rfd::FileDialog::new().add_filter("Music", &MUSIC_AND_PACKS).pick_files().map(Picked::Songs));
     }
 
     fn pick_folder(&mut self, ctx: &egui::Context) {
@@ -196,7 +220,7 @@ impl App {
         }
         if let Some(receive) = &self.picked {
             match receive.try_recv() {
-                Ok(Picked::Songs(paths)) => self.queue.add(paths, self.place()),
+                Ok(Picked::Songs(paths)) => self.take_files(paths),
                 Ok(Picked::SongsFolder(folder)) => {
                     self.mixes = list_mixes(&folder);
                     self.songs_folder = folder;
@@ -223,11 +247,58 @@ impl App {
         }
     }
 
+    /// Add songs, or show what's in a pack.
+    pub fn take_files(&mut self, mut files: Vec<PathBuf>) {
+        let packs: Vec<PathBuf> = files.extract_if(.., |f| Pack::is_pack(f)).collect();
+        if !packs.is_empty() && !self.has_folder() {
+            self.bad_pack = Some("Choose where songs go first".into());
+        } else if let Some(file) = packs.first()
+            && !self.share.as_ref().is_some_and(ShareWindow::busy)
+        {
+            match Pack::open(file) {
+                Ok(pack) => self.share = Some(ShareWindow::Add(Add::new(pack, &self.songs_folder))),
+                Err(why) => self.bad_pack = Some(format!("{why:#}")),
+            }
+        }
+        if !files.is_empty() {
+            self.make_way();
+            self.queue.add(files, self.place());
+        }
+    }
+
+    fn share_button(&mut self, ui: &mut egui::Ui) {
+        let mix = self.pack().filter(|p| p.is_dir());
+        let button = ui.add_enabled(mix.is_some(), Button::new("Share…"));
+        if button.on_hover_text("Save this mix as one file to send to people").clicked()
+            && let Some(mix) = mix
+        {
+            self.share = Some(ShareWindow::Save(Save::new(&mix)));
+        }
+    }
+
+    /// The windows about packs.
+    fn share_windows(&mut self, ctx: &egui::Context) {
+        if self.share.as_mut().is_some_and(|s| s.show(ctx)) {
+            self.share = None;
+            self.mixes = list_mixes(&self.songs_folder);
+        }
+        if let Some(why) = &self.bad_pack {
+            let shown = egui::Modal::new(egui::Id::unique("bad pack")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading("Can't open that");
+                ui.label(why);
+                ui.button("Close").clicked()
+            });
+            if shown.inner || shown.should_close() {
+                self.bad_pack = None;
+            }
+        }
+    }
+
     fn take_dropped(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() && (self.level != Level::Easy || self.has_folder()) {
-            self.make_way();
-            self.queue.add(dropped, self.place());
+            self.take_files(dropped);
         }
     }
 
@@ -354,6 +425,7 @@ impl App {
                         self.pick_files(ui.ctx());
                     }
                 });
+                self.share_button(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let entries = &self.queue.entries;
                     let busy = entries.iter().filter(|e| e.busy()).count();
@@ -488,6 +560,7 @@ impl App {
             if ui.add_enabled(pack.is_some(), update).on_hover_text("Make this mix's songs again").clicked() {
                 self.update = pack.as_deref().map(Update::new);
             }
+            self.share_button(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let text = match to_make {
                     0 => "Make songs".to_string(),
@@ -528,7 +601,7 @@ impl App {
             }
             for (count, why) in [
                 (update.current, "already up to date"),
-                (update.edited, "left alone, because the steps were edited by hand"),
+                (update.edited, "left alone, because somebody worked on the steps"),
                 (update.others, "left alone, because this app didn't make the steps"),
             ] {
                 if count > 0 {
@@ -766,6 +839,7 @@ fn result(ui: &mut egui::Ui, entry: &Entry) {
         ui.label("This mix already has a song with this name, so it was left alone.");
         match existing {
             Existing::Edited => drop(ui.colored_label(AMBER, "Its steps were edited by hand.")),
+            Existing::Shared => drop(ui.colored_label(AMBER, "It came in a pack, with somebody's own steps.")),
             Existing::NotOurs => drop(ui.colored_label(AMBER, "Its steps weren't made by this app.")),
             Existing::Current | Existing::Older => {}
         }
@@ -857,6 +931,7 @@ impl eframe::App for App {
                 self.update_dialog(&ui.ctx().clone());
             }
         }
+        self.share_windows(&ui.ctx().clone());
         if ui.input(|i| !i.raw.hovered_files.is_empty()) {
             let area = ui.ctx().content_rect();
             let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
@@ -1277,6 +1352,88 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn share_a_mix_and_add_it_again() {
+        let dir = scratch("share");
+        // Songs that sound different, so they can't be mixed up.
+        for (name, first) in [("One", 300.0f32), ("Two", 470.0)] {
+            let tone = |i: usize| {
+                let (beat, t) = (i / 11_025, (i % 11_025) as f32 / 44_100.0);
+                let pitch = first * 2f32.powf(((beat * beat * 7 + beat * first as usize) % 24) as f32 / 12.0);
+                0.5 * (t * pitch * std::f32::consts::TAU).sin() * (-t * 8.0).exp()
+            };
+            let left: Vec<f32> = (0..44_100 * 30).map(tone).collect();
+            let audio = stepmaker::Audio { rate: 44_100, right: left.clone(), left };
+            audio.write_ogg(&dir.join(format!("Some Band - {name}.ogg"))).unwrap();
+        }
+        let mut harness = window(&dir.join("Songs/Party"));
+        let music = [dir.join("Some Band - One.ogg"), dir.join("Some Band - Two.ogg")];
+        harness.state_mut().queue.add(music.to_vec(), Place::Chosen);
+        wait(&mut harness, |app| app.queue.entries.len() == 2 && idle(app));
+        harness.run_steps(3);
+
+        harness.get_by_label("Share…").click();
+        harness.run_steps(3);
+        shot(&mut harness, "share-choose");
+        harness.get_by_label("Save 2 songs…");
+        harness.get_by_label("Some Band - Two").click();
+        harness.run_steps(3);
+        harness.get_by_label("Save 1 song…");
+        harness.get_by_label("Some Band - Two").click();
+        harness.run_steps(2);
+        let file = dir.join("Party");
+        let ctx = harness.ctx.clone();
+        let Some(ShareWindow::Save(save)) = &mut harness.state_mut().share else { panic!("no window") };
+        save.save(&ctx, file);
+        wait(&mut harness, |app| !app.share.as_ref().unwrap().busy());
+        // The window hears about it when it's drawn.
+        harness.run_steps(3);
+        shot(&mut harness, "share-saved");
+        harness.get_by_label("Close").click();
+        harness.run_steps(3);
+        assert!(harness.state().share.is_none());
+
+        // Somebody else gets it, with only one of the songs.
+        let file = dir.join("Party.steppack");
+        harness.state_mut().set_output(dir.join("Theirs/Mine"));
+        harness.state_mut().take_files(vec![file.clone()]);
+        harness.run_steps(3);
+        shot(&mut harness, "add-empty");
+        harness.get_by_label("Find it in my music folder…");
+        let Some(ShareWindow::Add(add)) = &mut harness.state_mut().share else { panic!("no window") };
+        add.look_in(&ctx, vec![music[0].clone()]);
+        wait(&mut harness, |app| !app.share.as_ref().unwrap().busy());
+        harness.run_steps(3);
+        shot(&mut harness, "add-half");
+        harness.get_by_label("1 song added. Restart the game to see new songs.");
+        harness.get_by_label("Some Band - Two: music not found");
+        let Some(ShareWindow::Add(add)) = &mut harness.state_mut().share else { panic!("no window") };
+        add.look_in(&ctx, vec![dir.clone()]);
+        wait(&mut harness, |app| !app.share.as_ref().unwrap().busy());
+        harness.run_steps(3);
+        shot(&mut harness, "add-done");
+        for name in ["One", "Two"] {
+            let steps = |mix: &str| std::fs::read(dir.join(format!("{mix}/Party/Some Band - {name}/song.sm"))).unwrap();
+            assert_eq!(steps("Theirs"), steps("Songs"));
+        }
+        harness.get_by_label("Close").click();
+        harness.run_steps(3);
+
+        // Again, there's nothing left to do. And what isn't a pack is turned down.
+        harness.state_mut().take_files(vec![file.clone()]);
+        harness.run_steps(3);
+        harness.get_by_label("2 songs you already have");
+        assert!(harness.query_by_label("Find it in my music folder…").is_none());
+        harness.get_by_label("Close").click();
+        harness.run_steps(3);
+        std::fs::write(&file, "something else").unwrap();
+        harness.state_mut().take_files(vec![file]);
+        harness.run_steps(3);
+        shot(&mut harness, "add-broken");
+        harness.get_by_label("Can't open that");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn paste_a_link() {
         let dir = std::env::temp_dir().join(format!("stepmaker-link-{}", std::process::id()));

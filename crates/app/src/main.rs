@@ -5,6 +5,7 @@ mod easy;
 mod news;
 mod notify;
 mod queue;
+mod share;
 
 fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png")).unwrap_or_default();
